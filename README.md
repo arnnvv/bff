@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/arnnvv/bff/main/install.sh | sh
 
 This puts `bff` in `~/.local/bin`. To put it somewhere else, set `BFF_BIN` for the script: `... | BFF_BIN=/usr/local/bin sh`. Run it again to update, and delete the file to uninstall.
 
-There are builds for macOS 15 or later and for any Linux, on both ARM and Intel. On Windows, use WSL. The Intel Mac build hasn't been tried on a real machine yet.
+There are builds for macOS 15 or later and for any Linux, on ARM and on Intel or AMD. On Windows, use WSL. The Intel Mac build hasn't been tried on a real machine yet.
 
 To build it yourself you need Blood 0.0.26:
 
@@ -89,6 +89,6 @@ These are medians of a few runs, so don't read much into small gaps. The [full r
 
 [DESIGN.md](DESIGN.md) explains how it works, [test/README.md](test/README.md) how to run the tests. The notes from before and during the work are in `research/`.
 
-## Credits
+## License
 
-The shell scripts are adapted from fzf, which is MIT licensed. See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+bff is [MIT licensed](LICENSE). Its shell scripts are adapted from fzf, which is MIT licensed too. See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
