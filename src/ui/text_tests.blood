@@ -1,0 +1,85 @@
+/// Editing, measuring and cutting text.
+namespace bff.ui
+
+priv fn typed(text: str, cursor: u64) -> Editor {
+    let e = Editor {}
+    e.set(std.bytes.of_str(text))
+    e.cursor = cursor
+    e
+}
+
+priv fn shown(e: Editor) -> str { std.text.from_utf8_lossy(e.bytes()) }
+
+test "inserting and deleting" {
+    let e = typed("añb", 2)
+    e.insert(bff.text.decode(b"xy"))
+    assert shown(e) == "añxyb"
+    assert e.cursor == 4
+    e.delete_before()
+    assert shown(e) == "añxb"
+    assert e.delete_after()
+    assert !e.delete_after()
+    assert shown(e) == "añx"
+    e.cursor = 0
+    e.delete_before()
+    assert shown(e) == "añx"
+}
+
+test "killing keeps the text, unless there is none" {
+    let e = typed("one two", 7)
+    e.kill(4, 7)
+    e.kill(0, 0)
+    assert shown(e) == "one "
+    e.insert(e.killed.clone())
+    assert shown(e) == "one two"
+}
+
+test "words" {
+    let e = typed("foo barBaz/qux ", 15)
+    assert e.word_start(.Text) == 11
+    e.cursor = 10
+    assert e.word_start(.Text) == 4
+    assert e.word_start(.Parts) == 7
+    assert e.word_start(.Blank) == 4
+    e.cursor = 0
+    assert e.word_end(.Text) == 3
+}
+
+test "a query is never too long" {
+    let e = typed(std.text.repeat("x", MAX_QUERY + 5), MAX_QUERY + 5)
+    e.limit()
+    assert e.text.len() == MAX_QUERY
+    assert e.cursor == MAX_QUERY
+}
+
+test "fitting counts columns, not characters" {
+    let text = "日本a"
+    let all = Range { from: 0, to: text.len() }
+    assert fit(std.bytes.of_str(text), all, 0, 8, 5) == Fit { width: 5, cut: .None }
+    // A wide character is never cut in half.
+    assert fit(std.bytes.of_str(text), all, 0, 8, 3).cut == .Some(3)
+    assert cut_left(std.bytes.of_str(text), all, 8, 3) == 3
+    assert fit(b"a\tb", .{ from: 0, to: 3 }, 0, 8, 100).width == 9
+}
+
+test "breaking into rows" {
+    let how = Breaking { multi_line: true, columns: 4, sign_width: 0, by_word: false, tabstop: 8 }
+    let broken = break_rows(b"abcdef\ngh", how, 10)
+    assert broken.rows == [.{ from: 0, to: 4 }, .{ from: 4, to: 7 }, .{ from: 7, to: 9 }]
+    assert !broken.more
+    assert break_rows(b"abcdef\ngh", how, 2).more
+}
+
+priv fn cut(text: str, last_match: Option<u64>, keep_right: bool) -> Shown {
+    let c = Cutting { ellipsis: std.bytes.of_str(".."), scroll: true, scroll_margin: 10, keep_right, wrapped: false, tabstop: 8 }
+    c.show(std.bytes.of_str(text), .{ from: 0, to: text.len() }, .Middle, last_match, 6, 0)
+}
+
+test "a long row shows its last match" {
+    assert cut("abcdef", .None, false) == Shown { range: .{ from: 0, to: 6 }, left: false, right: false }
+    assert cut("abcdefghij", .None, false) == Shown { range: .{ from: 0, to: 4 }, left: false, right: true }
+    assert cut("abcdefghij", .None, true) == Shown { range: .{ from: 6, to: 10 }, left: true, right: false }
+    let middle = cut("abcdefghijklmnopqrst", .Some(10), false)
+    assert middle.left && middle.right
+    assert middle.range.from < 10 && middle.range.to >= 10
+}

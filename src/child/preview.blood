@@ -1,0 +1,157 @@
+/// The text of a preview window, built from a command's output as it arrives.
+namespace bff.child
+
+pub struct Preview {
+    /// Without their newlines. Draw them with `bff.ansi.cells`.
+    pub lines: Vec<bff.ansi.Parsed>
+    /// Grows when the command clears the screen: start again at the top.
+    pub cleared: u64
+    /// Lines dropped from the front so far, only while following.
+    pub dropped: u64
+    /// The output passed the limit and the rest is ignored. Cancel the command.
+    pub full: bool
+    priv follow: bool
+    priv tabstop: u64
+    priv state: bff.ansi.State
+    /// The start of a line that has not ended.
+    priv partial: Vec<u8>
+    priv sizes: Vec<u64>
+    priv size: u64
+}
+
+/// Kept output. `LINE_COST` stands for the memory a line needs besides its text.
+priv const MAX_SIZE: u64 = 33_554_432
+priv const LINE_COST: u64 = 128
+/// A longer line is broken, so that output without newlines stays bounded and visible.
+priv const MAX_LINE: u64 = 1_048_576
+
+/// With `follow` the end of long output is kept, otherwise the beginning.
+pub fn Preview.new(follow: bool, tabstop: u64) -> Preview {
+    Preview { lines: [], cleared: 0, dropped: 0, full: false, follow, tabstop, state: bff.ansi.State {}, partial: [], sizes: [], size: 0 }
+}
+
+/// Adds output. As in fzf, a line appears once its newline has arrived.
+pub fn Preview.feed(mut p: Preview, bytes: [u8]) {
+    let from: u64 = 0
+    while from < bytes.len() && !p.full {
+        let newline = std.bytes.find_byte(bytes, from, bytes.len(), '\n')
+        let end = std.num.min(newline, from + MAX_LINE - p.partial.len())
+        p.partial.push_bytes(bytes[from..end])
+        from = end
+        if end == newline && newline < bytes.len() {
+            p.end_line()
+            from += 1
+        } else if p.partial.len() == MAX_LINE {
+            p.end_line()
+        }
+    }
+}
+
+/// Adds the last line if the output did not end in a newline. Call it on `Event.Done`.
+pub fn Preview.finish(mut p: Preview) { if !p.partial.is_empty() && !p.full { p.end_line() } }
+
+priv fn Preview.end_line(mut p: Preview) {
+    let line = std.mem.take(mut p.partial)
+    let clear = b"\x1b[2J"
+    let at = std.bytes.find(line, 0, line.len(), clear)
+    if at == line.len() {
+        for row in split_rows(line, p.tabstop) { p.add(row) }
+        return
+    }
+    p.reset()
+    for row in split_rows(line[at + clear.len()..], p.tabstop) { p.add(row) }
+}
+
+priv fn Preview.reset(mut p: Preview) {
+    p.lines = []
+    p.sizes = []
+    p.size = 0
+    p.state = bff.ansi.State {}
+    p.cleared += 1
+}
+
+priv fn Preview.add(mut p: Preview, row: [u8]) {
+    if p.full { return }
+    let parsed = bff.ansi.parse(without_strings(row), mut p.state)
+    if p.state.fill is .Some(color) { parsed.fills.push(bff.ansi.Fill { at: parsed.text.len(), color }) }
+    p.state.fill = .None
+    let size = parsed.text.len() + LINE_COST + parsed.spans.len() * std.mem.size_of<bff.ansi.Span>()
+    for link in parsed.links { size += link.uri.len() + link.params.len() }
+    p.lines.push(parsed)
+    p.sizes.push(size)
+    p.size += size
+    if p.size <= MAX_SIZE { return }
+    if p.follow { p.drop_oldest() } else { p.full = true }
+}
+
+/// Drops at least half, so that it happens rarely.
+priv fn Preview.drop_oldest(mut p: Preview) {
+    let count: u64 = 0
+    while p.size > MAX_SIZE / 2 && count + 1 < p.lines.len() {
+        p.size -= p.sizes[count]
+        count += 1
+    }
+    let line: u64 = 0
+    p.lines.retain({ _ =>
+        line += 1
+        line > count
+    })
+    p.sizes = p.sizes.slice(count, p.sizes.len())
+    p.dropped += count
+}
+
+/// Rows of a line that moves down with `ESC D` (IND), which keeps the column. Image tools draw
+/// indented blocks this way.
+priv fn split_rows(line: [u8], tabstop: u64) -> Vec<Vec<u8>> {
+    let rows: Vec<Vec<u8>> = []
+    let column: u64 = 0
+    let from: u64 = 0
+    loop {
+        let end = std.bytes.find(line, from, line.len(), b"\x1bD")
+        let row: Vec<u8> = Vec.filled(column, ' ')
+        row.push_bytes(line[from..end])
+        rows.push(row)
+        if end == line.len() { return rows }
+        column += bff.ansi.width(bff.ansi.strip(without_strings(line[from..end])), column, tabstop)
+        let back = cursor_back(line[from..end])
+        column -= std.num.min(back, column)
+        // The indent also has to fit in a line.
+        column = std.num.min(column, MAX_COLUMN)
+        from = end + 2
+    }
+}
+
+priv const MAX_COLUMN: u64 = 1000
+
+/// Columns that a final `ESC [ n D` moves back.
+priv fn cursor_back(row: [u8]) -> u64 {
+    if !row.ends_with(b"D") { return 0 }
+    let start = row.len() - 1
+    while start > 0 && row[start - 1] >= '0' && row[start - 1] <= '9' { start -= 1 }
+    if start < 2 || row[start - 1] != '[' || row[start - 2] != 0x1b { return 0 }
+    if start == row.len() - 1 { return 1 }
+    let n: u64 = 0
+    for b in row[start..row.len() - 1] { n = std.num.min(n * 10 + (b - '0').to_u64(), 1_000_000) }
+    n
+}
+
+/// Drops device control, application and privacy strings (`ESC P`, `ESC _`, `ESC ^`) with their
+/// content: images that bff doesn't show.
+priv fn without_strings(row: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(row.len())
+    let from: u64 = 0
+    let at: u64 = 0
+    loop {
+        let start = std.bytes.find_byte(row, at, row.len(), 0x1b)
+        if start == row.len() { break }
+        at = start + 1
+        if at == row.len() || std.bytes.find_byte_opt(b"P_^", row[at]) is .None { continue }
+        let end = std.bytes.find(row, at, row.len(), b"\x1b\\")
+        if end == row.len() { continue }
+        out.push_bytes(row[from..start])
+        at = end + 2
+        from = at
+    }
+    out.push_bytes(row[from..])
+    out
+}

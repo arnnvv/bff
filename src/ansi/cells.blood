@@ -1,0 +1,80 @@
+/// The one place that decides how many columns text takes.
+namespace bff.ansi
+
+@derive(Copy, Eq, Show)
+pub enum Glyph {
+    /// The bytes themselves.
+    Text
+    /// Blank columns up to the next tab stop.
+    Tab
+    /// Shown as `RETURN_SIGN` and `NEWLINE_SIGN`, dimmed.
+    Return
+    Newline
+    /// A byte that is not UTF-8, shown as U+FFFD.
+    Invalid
+}
+
+pub const RETURN_SIGN: str = "␍"
+pub const NEWLINE_SIGN: str = "␊"
+pub const INVALID_SIGN: str = "\u{fffd}"
+
+/// One grapheme cluster on screen: `text[start..end]`, in bytes, takes `width` columns from `column`.
+/// Control characters, bidi overrides and marks with nothing to sit on take no column and get no cell.
+@derive(Copy, Eq, Show)
+pub struct Cell {
+    pub start: u64
+    pub end: u64
+    pub column: u64
+    pub width: u64
+    pub glyph: Glyph
+}
+
+/// The cluster at byte `at` when the cursor is in `column`. Its width may be 0.
+pub fn cell_at(text: [u8], at: u64, column: u64, tabstop: u64) -> Cell {
+    let b = text[at]
+    let next_ascii = at + 1 == text.len() || text[at + 1] < 0x80
+    if b >= 0x20 && b < 0x7f && next_ascii { return Cell { start: at, end: at + 1, column, width: 1, glyph: .Text } }
+    if b == '\t' {
+        let stop = std.num.max(tabstop, 1)
+        return Cell { start: at, end: at + 1, column, width: stop - column % stop, glyph: .Tab }
+    }
+    // CR LF is a single cluster, but each is shown.
+    if b == '\r' { return Cell { start: at, end: at + 1, column, width: 1, glyph: .Return } }
+    if b == '\n' { return Cell { start: at, end: at + 1, column, width: 1, glyph: .Newline } }
+    let end = std.text.next_grapheme_bytes(text, at)
+    if (try std.text.from_utf8_slice(text[at..end])) is .Ok(cluster) {
+        let hidden = std.text.term_hazard_at(text, at) is .Some(_)
+        return Cell { start: at, end, column, width: if hidden { 0 } else { std.text.grapheme_width(cluster) }, glyph: .Text }
+    }
+    Cell { start: at, end, column, width: 1, glyph: .Invalid }
+}
+
+/// The cells of `text` that fit whole into columns `column..limit`.
+pub fn cells_within(text: [u8], column: u64, limit: u64, tabstop: u64) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    let at: u64 = 0
+    let next = column
+    while at < text.len() {
+        let cell = cell_at(text, at, next, tabstop)
+        at = cell.end
+        if cell.width == 0 { continue }
+        if next + cell.width > limit { break }
+        next += cell.width
+        out.push(cell)
+    }
+    out
+}
+
+pub fn cells(text: [u8], tabstop: u64) -> Vec<Cell> { cells_within(text, 0, std.u64.MAX / 2, tabstop) }
+
+/// The columns `text` takes when it starts in `column`.
+pub fn width(text: [u8], column: u64, tabstop: u64) -> u64 {
+    let at: u64 = 0
+    let next = column
+    while at < text.len() {
+        let cell = cell_at(text, at, next, tabstop)
+        at = cell.end
+        next += cell.width
+    }
+    next - column
+}

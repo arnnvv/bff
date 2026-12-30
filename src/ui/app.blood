@@ -1,0 +1,576 @@
+/// The running finder: the state, and the engine, the commands and the terminal around it.
+namespace bff.ui
+
+/// Why the finder ends.
+pub enum Outcome {
+    Accept
+    /// Print the query alone.
+    PrintQuery
+    Quit
+    /// The terminal is gone, or something failed.
+    Failed
+    Become { command: bff.child.Command, env: bff.child.Env }
+}
+
+/// A `transform` in the background: what to do with the output of a job.
+priv struct Capture { priv job: u64, priv action: bff.cli.Action }
+
+/// What the preview was made for. It is made again when this changes.
+@derive(Eq)
+priv struct PreviewKey {
+    priv input_rev: u64
+    priv item: Option<bff.engine.ItemId>
+    priv selections: u64
+    /// Only if the command uses them.
+    priv query: Option<Vec<u8>>
+    priv matches: Option<(u64, u64)>
+}
+
+pub linear struct App {
+    pub s: State
+    pub session: bff.engine.Session
+    pub runner: bff.child.Runner
+    pub tty: Tty
+    priv painter: Painter
+    pub outcome: Option<Outcome>
+    /// Lines of `print`, and the key of `--expect` that ended it.
+    pub printed: Vec<str>
+    pub pressed: str
+    /// The bindings as given, for `rebind`.
+    priv bound: Vec<bff.cli.Bind>
+    /// Bindings that `trigger` is running, so that they can't run each other for ever.
+    priv triggering: Vec<bff.cli.Trigger>
+    /// How often actions with several values have turned them: from the list as given to the list now.
+    priv turns: Map<str, str>
+    /// Since when `wait` blocks other actions, or 0.
+    priv blocked_at: u64
+    /// Actions left to do when the search is finished.
+    priv pending: Vec<bff.cli.Action>
+    /// What was last searched for, and the `query_rev` it will have.
+    priv searched: Vec<u8>
+    priv wanted_rev: u64
+    /// Whether the engine has yet to be told. The key that asked is drawn first, while the processors are free.
+    priv unsent: bool
+    /// Events that wait for the current binding to end.
+    priv events: Vec<bff.cli.Event>
+    priv loaded: bool
+    /// The last final result that was announced.
+    priv announced: Option<bff.engine.View>
+    priv focus: Option<(u64, Option<bff.engine.ItemId>)>
+    priv focus_key: Option<Vec<u32>>
+    priv following_focus: bool
+    /// The text of the tracked item under `--id-nth` while a reload has not brought it back.
+    priv track_key: Option<Vec<u32>>
+    priv track_sync: bool
+    /// Where the cursor goes with the next result, wherever this item is then.
+    priv returning: Option<bff.engine.ItemId>
+    /// Selections to restore after `reload-sync` with `--id-nth`.
+    priv lost_selections: Vec<Vec<u32>>
+    priv reload_job: Option<u64>
+    priv reload_text: str
+    priv new_reload: Option<Reload>
+    priv captures: Vec<Capture>
+    priv info_job: Option<u64>
+    priv info_key: str
+    priv preview_key: Option<PreviewKey>
+    priv preview_scroll: str
+    priv last_action: str
+    priv last_key: Option<bff.cli.Key>
+    priv active_at: u64
+    priv mouse: Mouse
+    priv changes: Changes
+    /// Rows of the prompt in the last frame.
+    priv input_place: (u64, u64)
+}
+
+// Terminal
+
+/// The rows that `--height` asks for on a terminal with `total` rows.
+pub fn wanted_rows(o: bff.cli.Options, total: u64) -> u64 {
+    let .Some(height) = o.height else { return total }
+    let value = height.size.value
+    if height.size.percent {
+        let share = if height.inverse { 100.0 - value } else { value }
+        return std.num.max((share * total.to_f64() / 100.0).to_u64(), o.min_height)
+    }
+    if height.inverse { std.num.max(total.to_i64() - value.to_i64(), 1).to_u64() } else { value.to_u64() }
+}
+
+/// The least rows that show all of `items`, for `--height=~N`.
+pub fn State.adapted_rows(mut s: State, limit: u64) -> u64 {
+    loop (rows: u64 = limit) {
+        s.rows = rows
+        s.arrange()
+        let shown = s.list_rows()
+        if rows <= 1 || shown == 0 { break rows }
+        s.rows = rows - 1
+        s.arrange()
+        if s.list_rows() < s.view.total || s.list_rows() >= shown { break rows }
+        continue(rows - 1)
+    }
+}
+
+fn App.rows(mut a: App) -> u64 {
+    let limit = std.num.min(wanted_rows(a.s.o, a.tty.terminal_rows), a.tty.terminal_rows)
+    let adaptive = if a.s.o.height is .Some(height) { height.adaptive } else { false }
+    if adaptive { a.s.adapted_rows(limit) } else { limit }
+}
+
+/// Takes the terminal and arranges the screen for it. False if there is none.
+pub fn App.show(mut a: App) -> bool needs { std.os.Libc, std.sys.Env } {
+    let _ = a.tty.measure()
+    a.s.columns = a.tty.columns
+    let rows = a.rows()
+    if !a.tty.open(rows) { return false }
+    a.painter.forget()
+    a.fit()
+    true
+}
+
+/// Gives the terminal back, clean.
+pub fn App.hide(mut a: App) needs { std.os.Libc } {
+    let out = std.bytes.Bytes.new()
+    a.painter.move_to(mut out, 0, 0)
+    a.tty.close(out.view_of())
+}
+
+fn App.fit(mut a: App) {
+    a.s.columns = a.tty.columns
+    a.s.rows = a.tty.rows
+    a.s.arrange()
+    a.s.preview.keep_up(a.s.preview_page())
+}
+
+/// After the terminal has changed its size, or its content is unknown.
+pub fn App.resize(mut a: App) -> bool needs { std.os.Libc } {
+    let _ = a.tty.measure()
+    a.s.columns = a.tty.columns
+    // Otherwise the start of the query stays hidden in a wider window.
+    a.s.scrolled = 0
+    let rows = a.rows()
+    let out = std.bytes.Bytes.new()
+    a.painter.move_to(mut out, 0, 0)
+    let ok = a.tty.write(out.view_of()) && a.tty.resize(rows)
+    a.painter.forget()
+    a.fit()
+    ok
+}
+
+/// Draws the new query and leaves the rest as it is, which takes a fraction of the time. False if that can't be
+/// done, or didn't work.
+pub fn App.paint_query(mut a: App) -> bool needs { std.os.Libc } {
+    let place = a.s.input_place()
+    if a.changes.bell || a.s.o.no_input || a.input_place != place { return false }
+    let .Some(g) = a.painter.sketch() else { return false }
+    a.s.scroll_query()
+    a.s.redraw_input(mut g)
+    let out = std.bytes.Bytes.new()
+    a.painter.draw_rows(mut out, move g, place.0, place.1)
+    a.tty.write(out.view_of())
+}
+
+/// Draws what has changed. False if the terminal is gone.
+pub fn App.paint(mut a: App) -> bool needs { std.os.Libc } {
+    a.s.fill(mut a.session)
+    a.s.scroll_query()
+    let out = std.bytes.Bytes.new()
+    if a.changes.bell {
+        out.push_byte(7)
+        a.changes.bell = false
+    }
+    let g = a.painter.canvas(a.s.columns, a.s.rows)
+    render(a.s, mut g)
+    a.painter.draw(mut out, move g)
+    a.input_place = a.s.input_place()
+    a.tty.write(out.view_of())
+}
+
+// Commands
+
+/// A record without its colours.
+fn App.plain_text(a: App, id: bff.engine.ItemId) -> Vec<u8> {
+    let text = a.session.original(id)
+    if a.s.o.ansi { bff.ansi.strip(text) } else { text }
+}
+
+fn App.item(a: App, id: bff.engine.ItemId) -> bff.child.Item { .{ text: a.plain_text(id), index: .Some(id.index) } }
+
+/// The selected items, or else the current one.
+pub fn App.chosen(mut a: App) -> Vec<bff.engine.ItemId> {
+    let ids = a.s.selection()
+    if ids.is_empty() && a.s.current_item(mut a.session) is .Some(id) { ids.push(id) }
+    ids
+}
+
+/// What the placeholders of a template stand for, or `None` if it can't be run now.
+fn App.context(mut a: App, template: str, always: bool) -> Option<bff.child.Context> {
+    let needs = bff.child.needs(std.bytes.of_str(template))
+    let current = a.s.current_item(mut a.session)
+    if !always && !needs.can_run(current is .Some(_), a.s.selected.len(), false) { return .None }
+    // The selection can be long, and most commands don't look at it.
+    let selected = if needs.selection || a.s.selected.len() == 0 { [a.item(id) for id in a.chosen()] } else { [] }
+    if selected.is_empty() { selected.push(bff.child.Item.none()) }
+    let matched: Vec<bff.child.Item> = []
+    if needs.matched { for position in 0..a.s.count() { if a.s.item_at(mut a.session, position) is .Some(id) { matched.push(a.item(id)) } } }
+    .Some(bff.child.Context {
+        current: .Some(if current is .Some(id) { a.item(id) } else { bff.child.Item.none() })
+        selected, matched, query: a.s.editor.bytes(), prompt: std.bytes.of_str(a.s.o.prompt)
+        action: a.last_action.clone(), print0: a.s.o.print0, force_plus: false
+    })
+}
+
+pub fn shell_of(o: bff.cli.Options) -> bff.child.Shell needs { std.sys.Env } {
+    let words: Vec<str> = []
+    if (try bff.cli.split_words(std.bytes.of_str(o.with_shell))) is .Ok(parts) { for part in parts { words.push(std.text.from_utf8_lossy(part.view_of())) } }
+    bff.child.Shell.new(words)
+}
+
+/// The command a template stands for now, or `None` if it does not run without an item.
+fn App.expand(mut a: App, template: str, always: bool) -> Option<bff.child.Command> needs { std.os.Libc, std.sys.Env } {
+    let context = a.context(template, always)?
+    match try bff.child.expand(std.bytes.of_str(template), shell_of(a.s.o), a.s.o.delimiter, context) {
+        .Ok(command) => .Some(command),
+        .Err(bff.child.Failed { message }) => {
+            a.s.problem = .Some(message)
+            .None
+        },
+    }
+}
+
+fn App.environment(mut a: App, for_preview: bool, move info: Option<str>) -> bff.child.Env needs { std.sys.Env } {
+    let s = a.s
+    let current = s.current_item(mut a.session)
+    let (header_word, header_nth) = s.clicked_header()
+    let raw: Option<bool> = if !s.o.raw { .None } else if current is .Some(id) { .Some(a.session.rank_of(s.view, id) is .Some(_)) } else { .Some(false) }
+    let item: Option<Vec<u8>> = if current is .Some(id) { .Some(a.plain_text(id)) } else { .None }
+    bff.child.environment(bff.child.Vars {
+        query: s.editor.bytes(), action: a.last_action.clone()
+        key: if a.last_key is .Some(key) { key.name() } else { "" }
+        idle_ms: (std.perf.now_ns() - a.active_at) / 1_000_000
+        prompt: std.bytes.of_str(s.o.prompt), ghost: s.o.ghost.clone(), pointer: (s.o.pointer ?? "").clone()
+        border_label: s.o.border_label.text.clone(), list_label: s.o.list_label.text.clone(), input_label: s.o.input_label.text.clone()
+        header_label: s.o.header_label.text.clone(), footer_label: s.o.footer_label.text.clone(), preview_label: s.o.preview.label.text.clone()
+        upwards: s.o.layout is .Default, nth: s.nth_text.clone(), with_nth: s.with_nth_text.clone(), raw
+        wrap: if s.o.wrap_word { .Some("word") } else if s.o.wrap { .Some("char") } else { .None }
+        input_state: if s.o.no_input { .Hidden } else if s.o.disabled { .Disabled } else { .Enabled }
+        total: s.view.total, matched: s.view.matched, selected: s.selected.len()
+        lines: s.rows, columns: s.columns, position: std.num.min(s.count(), s.cursor + 1), current: item
+        click_header_line: s.header_click.line, click_header_column: s.header_click.column
+        click_header_word: header_word, click_header_nth: header_nth
+        click_footer_line: s.footer_click.line, click_footer_column: s.footer_click.column, click_footer_word: s.clicked_footer()
+        preview: a.preview_pane(), info
+    }, for_preview)
+}
+
+fn App.preview_pane(a: App) -> Option<bff.child.Pane> {
+    let area = a.s.windows.preview?
+    let top = if a.tty.zoomed { 0 } else { a.tty.top ?? 0 }
+    .Some(.{ lines: area.height.to_u64(), columns: area.width.to_u64(), top: top + area.top.to_u64(), left: area.left.to_u64() })
+}
+
+/// Waits for a command and returns its output. Only Ctrl-C ends it early.
+fn App.wait_for(mut a: App, job: u64) -> Vec<u8> needs { std.os.Libc, std.sys.ProcSys, terminal.TermWakeSys, bff.child.Posix } {
+    loop {
+        if a.runner.wait(job, 50_000_000) is .Some(event) {
+            return if event is .Done { output, .. } { output.clone() } else { [] }
+        }
+        if a.tty.interrupted() {
+            a.runner.cancel(job)
+            return []
+        }
+    }
+}
+
+fn App.run_silent(mut a: App, template: str) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    a.start_preview_now()
+    let .Some(command) = a.expand(template, false) else { return }
+    let env = a.environment(false, .None)
+    let job = a.runner.start(.Silent, command, env)
+    let _ = a.wait_for(job)
+}
+
+/// Gives the terminal to a command until it ends.
+fn App.run_on_terminal(mut a: App, template: str) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    a.start_preview_now()
+    let .Some(command) = a.expand(template, false) else { return }
+    let env = a.environment(false, .None)
+    let zoomed = a.tty.zoomed
+    a.hide()
+    a.tty.lend(true)
+    let _ = try bff.child.run_foreground(shell_of(a.s.o), command, env, a.tty.path)
+    a.tty.lend(false)
+    if !a.show() { a.outcome = .Some(.Failed) }
+    if zoomed { a.zoom(true) }
+}
+
+fn App.zoom(mut a: App, on: bool) needs { std.os.Libc } {
+    let out = std.bytes.Bytes.new()
+    a.painter.move_to(mut out, 0, 0)
+    let _ = a.tty.write(out.view_of())
+    let rows = a.rows()
+    if !a.tty.zoom(on, rows) { a.outcome = .Some(.Failed) }
+    a.painter.forget()
+    a.fit()
+}
+
+/// Stops bff as Ctrl-Z does other programs.
+fn App.suspend(mut a: App) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, terminal.TermWakeSys, bff.child.Posix } {
+    a.hide()
+    let stop: i32 = if std.os.target() == .MacOs { 18 } else { 20 }
+    let _ = try std.sys.ProcSys.send_signal(0, stop)
+    if !a.show() { a.outcome = .Some(.Failed) }
+}
+
+// Searching
+
+fn App.search_text(a: App) -> Vec<u8> {
+    if a.s.search is .Some(text) { return text.clone() }
+    if a.s.o.disabled { a.searched.clone() } else { a.s.editor.bytes() }
+}
+
+/// Notes a new query, for `send`.
+fn App.submit(mut a: App) {
+    let text = a.search_text()
+    if text == a.searched { return }
+    a.searched = text
+    // Keys that arrive together make one search.
+    if !a.unsent { a.wanted_rev += 1 }
+    a.unsent = true
+}
+
+/// Tells the engine about a new query.
+fn App.send(mut a: App) needs { terminal.TermWakeSys } {
+    if !a.unsent { return }
+    a.unsent = false
+    a.session.search(a.searched)
+}
+
+/// Whether the list answers the query, though more input may come.
+fn App.is_answered(a: App) -> bool { a.s.view.query_rev == a.wanted_rev }
+
+/// Whether nothing will change the list any more.
+fn App.is_finished(a: App) -> bool { a.is_answered() && a.s.view.current && !a.s.reading }
+
+/// Which result to take over.
+@derive(Copy, Eq)
+pub enum Until {
+    /// The newest there is.
+    Now
+    /// The one for the current query.
+    Current
+}
+
+/// Takes over a newer result, if there is one.
+pub fn App.refresh(mut a: App, until: Until) needs { std.os.Libc, std.sys.ProcSys, terminal.TermWakeSys, bff.child.Posix } {
+    let old = a.s.view
+    let item = a.s.current_item(mut a.session)
+    let keys = if a.track_sync && item is .Some(_) { [a.key_of(id) for id in a.s.selection()] } else { [] }
+    if until != .Now { a.send() }
+    let view = if until is .Now { a.session.view() } else { a.session.wait_current() }
+    let reading = view.reading || a.reload_job is .Some(_) || a.new_reload is .Some(_)
+    if view == old && reading == a.s.reading { return }
+    let needed_row = old.total > 0 || a.s.reading
+    a.s.view = view
+    a.s.reading = reading
+    if view.input_rev != old.input_rev {
+        a.s.cache.clear()
+        a.lost_selections = keys
+        a.s.clear_selection()
+    }
+    if view.query_rev != old.query_rev { a.s.cache.clear() }
+    if a.s.header_lines.len() < a.s.o.header_lines || view.input_rev != old.input_rev { a.take_header() }
+    if view.first > old.first { for id in a.s.selection() { if id.index < view.first { a.s.deselect(id) } } }
+    a.keep_item(item, view.input_rev == old.input_rev)
+    if needed_row != (view.total > 0 || a.s.reading) { a.s.arrange() }
+    let _ = a.s.go_to(a.s.cursor.to_i64())
+    a.announce(old)
+}
+
+fn App.take_header(mut a: App) {
+    let state = bff.ansi.State {}
+    a.s.header_lines = [if a.s.o.ansi { Styled.parse(line, mut state) } else { Styled.plain(line.clone()) } for line in a.session.header_lines()]
+}
+
+/// The fields of an item that tell it from others across reloads.
+fn App.key_of(a: App, id: bff.engine.ItemId) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for field in bff.fields.select(bff.fields.split(a.plain_text(id), a.s.o.delimiter), a.s.o.id_nth) { out.append_copy(field.text) }
+    bff.fields.strip_delimiter(move out, a.s.o.delimiter)
+}
+
+/// Follows the tracked item to its new place.
+fn App.keep_item(mut a: App, item: Option<bff.engine.ItemId>, same_input: bool) {
+    if a.track_key is .Some(key) {
+        if a.track_sync && a.s.reading { return }
+        for position in 0..a.s.count() {
+            let .Some(id) = a.s.item_at(mut a.session, position) else { break }
+            if a.key_of(id) != key { continue }
+            a.s.cursor = position
+            if a.s.tracking is .Current { .. } { a.s.tracking = .Current { id: .Some(id) } }
+            a.stop_tracking()
+            break
+        }
+        if !a.s.reading { a.stop_tracking() }
+        return
+    }
+    if a.returning is .Some(id) && a.is_answered() {
+        a.returning = .None
+        if a.s.position_of(mut a.session, id) is .Some(position) { a.s.cursor = position }
+        return
+    }
+    if !same_input || a.s.tracking is .Off { return }
+    let wanted = if a.s.tracking is .Current { id } { id } else { item }
+    let .Some(id) = wanted else { return }
+    let from_top = less(a.s.cursor, a.s.offset)
+    if a.s.position_of(mut a.session, id) is .Some(position) {
+        a.s.cursor = position
+        a.s.offset = less(position, from_top)
+    } else if a.s.tracking is .Current { .. } {
+        a.s.tracking = .Off
+        a.s.cursor = from_top
+        a.s.offset = 0
+    }
+}
+
+fn App.stop_tracking(mut a: App) {
+    a.track_key = .None
+    a.s.track_blocked = false
+}
+
+fn App.restore_selections(mut a: App) {
+    if a.lost_selections.is_empty() { return }
+    let keys = std.mem.take(mut a.lost_selections)
+    for position in 0..a.s.count() {
+        let .Some(id) = a.s.item_at(mut a.session, position) else { break }
+        if keys.contains(a.key_of(id)) { let _ = a.s.select(id) }
+    }
+}
+
+/// Raises the events that a new result stands for.
+fn App.announce(mut a: App, old: bff.engine.View) {
+    let view = a.s.view
+    if !a.is_answered() { return }
+    let finished = view.current && !a.s.reading
+    if finished && !a.loaded {
+        a.loaded = true
+        a.restore_selections()
+        a.events.push(.Load)
+    }
+    if a.announced is .Some(last) && last == view { return }
+    if finished && view.matched == 0 { a.events.push(.Zero) }
+    if finished && view.matched == 1 { a.events.push(.One) }
+    if view.query_rev != old.query_rev || view.matched != old.matched || view.input_rev != old.input_rev || finished { a.events.push(.Result) }
+    if finished {
+        a.events.push(.ResultFinal)
+        a.announced = .Some(view)
+    }
+}
+
+// Preview
+
+fn App.wants_preview(a: App) -> bool {
+    let window = a.s.window()
+    !a.s.o.preview.command.is_empty() && !window.hidden && (a.s.windows.preview is .Some(_) || window.size.value == 0.0)
+}
+
+fn App.current_preview_key(mut a: App) -> PreviewKey {
+    let needs = bff.child.needs(std.bytes.of_str(a.s.o.preview.command))
+    PreviewKey {
+        input_rev: a.s.view.input_rev, item: a.s.current_item(mut a.session), selections: a.s.selections
+        query: if needs.query { .Some(a.s.editor.bytes()) } else { .None }
+        matches: if needs.matched { .Some((a.s.view.query_rev, a.s.view.matched)) } else { .None }
+    }
+}
+
+/// Starts the preview again if it is out of date and the list is not.
+pub fn App.check_preview(mut a: App) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    if !(a.wants_preview() || a.s.preview_forced) || !a.is_answered() || a.blocked_at > 0 || (a.s.view.total == 0 && a.s.reading) { return }
+    let key = a.current_preview_key()
+    if a.preview_key is .Some(old) && old == key { return }
+    if a.s.preview_forced {
+        a.s.preview_forced = false
+        a.fit()
+        if !a.wants_preview() { return }
+    }
+    let command = a.s.o.preview.command.clone()
+    a.start_preview(command, key)
+}
+
+/// A command in the same binding may count on the preview.
+fn App.start_preview_now(mut a: App) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } { if a.preview_key is .None { a.check_preview() } }
+
+fn App.start_preview(mut a: App, template: str, move key: PreviewKey) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    a.preview_key = .Some(key)
+    let window = a.s.window()
+    a.s.preview.next = .Some(bff.child.Preview.new(window.follow, a.s.o.tabstop))
+    a.s.preview.loading = false
+    a.preview_scroll = ""
+    let command = a.expand(template, false)
+    if move command is .Some(command) {
+        if !window.scroll.is_empty() && a.expand(window.scroll, false) is .Some(line) {
+            a.preview_scroll = std.text.from_utf8_lossy(line.text)
+            bff.child.remove_files(line.files)
+        }
+        let env = a.environment(true, .None)
+        a.s.preview.job = .Some(a.runner.start(.Preview, command, env))
+        a.s.preview.started = std.perf.now_ns()
+    } else {
+        a.runner.cancel_kind(.Preview)
+        a.s.preview.job = .None
+        a.show_preview()
+    }
+}
+
+/// Puts the output so far on the screen.
+fn App.show_preview(mut a: App) {
+    let page = a.s.preview_page()
+    let rows = page.rows
+    if a.s.preview.next is .Some(next) { rows = page.scroll(next.lines).rows }
+    let target = if a.preview_scroll.is_empty() { 0 } else { scroll_target(std.bytes.of_str(a.preview_scroll), rows) }
+    a.s.preview.show_next(page, a.s.window().follow, target)
+}
+
+/// When the preview has to be looked at again; 0 for not at all.
+fn App.preview_deadline(a: App) -> u64 {
+    if a.s.preview.job is .None || a.s.preview.next is .None { return 0 }
+    let started = a.s.preview.started
+    if a.s.preview.next is .Some(next) && !next.lines.is_empty() { return started + SHOW_NS }
+    if a.s.preview.loading { 0 } else { started + LOADING_NS }
+}
+
+/// True if the screen changes.
+fn App.check_preview_time(mut a: App) -> bool {
+    let due = a.preview_deadline()
+    if due == 0 || std.perf.now_ns() < due { return false }
+    if a.s.preview.next is .Some(next) && !next.lines.is_empty() { a.show_preview() } else { a.s.preview.loading = true }
+    true
+}
+
+fn App.feed_preview(mut a: App, bytes: [u8]) {
+    if std.mem.replace(mut a.s.preview.next, .None) is .Some(next) {
+        next.feed(bytes)
+        a.s.preview.next = .Some(next)
+        return
+    }
+    let (cleared, dropped) = (a.s.preview.content.cleared, a.s.preview.content.dropped)
+    a.s.preview.content.feed(bytes)
+    if a.s.preview.content.cleared != cleared { a.s.preview.offset = 0 }
+    a.s.preview.offset = less(a.s.preview.offset, a.s.preview.content.dropped - dropped)
+    a.s.preview.keep_up(a.s.preview_page())
+}
+
+/// Runs `--info-command` when what it shows has changed.
+pub fn App.check_info(mut a: App) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    if a.s.o.info_command.is_empty() {
+        a.s.info = .None
+        return
+    }
+    if a.info_job is .Some(_) || a.s.o.no_input { return }
+    let text = a.s.info_text()
+    let key = "$text ${a.s.cursor} ${a.s.view.input_rev} ${std.text.from_utf8_lossy(a.s.editor.bytes())} ${a.s.o.info_command}"
+    if key == a.info_key { return }
+    a.info_key = key
+    let .Some(command) = a.expand(a.s.o.info_command.clone(), true) else { return }
+    let env = a.environment(false, .Some(text))
+    a.info_job = .Some(a.runner.start(.Line, command, env))
+}

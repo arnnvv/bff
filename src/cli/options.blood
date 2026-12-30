@@ -1,0 +1,788 @@
+/// fzf's command line.
+namespace bff.cli
+
+/// Which entries the walker lists.
+@derive(Copy, Eq, Show)
+pub struct WalkerKinds { pub files: bool = true, pub dirs: bool = false, pub hidden: bool = true, pub follow: bool = true }
+
+/// Something to do instead of starting the finder.
+@derive(Eq, Show)
+pub enum Task {
+    Bash
+    Zsh
+    Help
+    Version
+    Man
+    /// `--compat`: which of fzf's options have no effect or are refused.
+    Compat
+    /// `--doctor`: which binary, scripts and key bindings are active.
+    Doctor
+    /// `--link=DIR`: make `DIR/fzf` run bff.
+    Link { dir: str }
+}
+
+pub const UNLIMITED: u64 = 2_147_483_647
+
+pub struct Options {
+    pub task: Option<Task> = .None
+    /// Set with `--filter`: print the matches and exit.
+    pub filter: Option<Vec<u8>> = .None
+    /// The text to start with.
+    pub initial_query: Vec<u8> = []
+
+    // Search
+    /// How to read the search syntax.
+    pub query: bff.query.Options = .{}
+    pub greedy: bool = false
+    pub scheme: Option<bff.match.SchemeName> = .None
+    /// Empty until a scheme or tiebreak sets it.
+    pub criteria: Vec<bff.match.Criterion> = []
+    pub delimiter: bff.fields.Delimiter = .Blank
+    pub nth: Vec<bff.fields.Range> = []
+    pub with_nth: Option<bff.fields.Template> = .None
+    /// `with_nth` as written, for `transform-with-nth`.
+    pub with_nth_text: str = ""
+    pub accept_nth: Option<bff.fields.Template> = .None
+    pub sort: bool = true
+    pub tac: bool = false
+    /// Keep only this many of the last lines; 0 keeps all.
+    pub tail: u64 = 0
+    /// `--disabled`: the query filters nothing.
+    pub disabled: bool = false
+    pub raw: bool = false
+    pub track: bool = false
+    pub id_nth: Vec<bff.fields.Range> = []
+    /// Wait for all input before showing the list.
+    pub sync: bool = false
+    /// 0 lets bff choose.
+    pub threads: u64 = 0
+
+    // Input and output
+    pub read0: bool = false
+    pub print0: bool = false
+    pub print_query: bool = false
+    pub ansi: bool = false
+    pub select_1: bool = false
+    pub exit_0: bool = false
+    pub expect: Vec<Expected> = []
+    pub walker: WalkerKinds = .{}
+    pub walker_roots: Vec<str> = ["."]
+    pub walker_skip: Vec<str> = [".git", "node_modules"]
+    pub history: Option<bff.history.History> = .None
+    /// `--with-shell`: the program and flags that commands are passed to.
+    pub with_shell: str = ""
+    pub tty_default: str = "/dev/tty"
+    pub force_tty_in: bool = false
+    pub no_input: bool = false
+
+    // Selection and bindings
+    /// The most items to select; 0 is off, `UNLIMITED` is no limit.
+    pub multi: u64 = 0
+    /// One entry per trigger. `finish` adds the default ones.
+    pub binds: Vec<Bind> = []
+    /// Some binding toggles the sort order, so the info line shows it.
+    pub shows_sort: bool = false
+    pub jump_labels: str = "asdfghjklqwertyuiopzxcvbnm1234567890ASDFGHJKLQWERTYUIOPZXCVBNM`~;:,<.>/?'\"!@#$$%^&*()[{]}-_=+"
+
+    // Screen
+    pub height: Option<Height> = .None
+    /// Lines, already counting borders and headers after `finish`.
+    pub min_height: u64 = 10
+    /// `--min-height=N+`: grow with borders and headers.
+    pub min_height_grows: bool = true
+    pub popup: Option<Popup> = .None
+    /// The one that is given last counts.
+    priv popup_after_height: bool = false
+    pub layout: Layout = .Default
+    pub margin: Margin = NO_MARGIN
+    pub padding: Margin = NO_MARGIN
+    pub mouse: bool = true
+    pub bold: bool = true
+    pub black: bool = false
+    pub unicode: bool = true
+    pub ambiguous_double: bool = false
+    pub clear_on_exit: bool = true
+    pub tabstop: u64 = 8
+    pub theme: Theme = Theme.empty()
+    /// None lets the terminal decide.
+    pub base_theme: Option<BaseTheme> = .None
+    /// The border of `--border` and the like without a style; `--style` sets it.
+    pub default_border: Border = .Rounded
+
+    pub border: Border = .Unset
+    pub list_border: Border = .Unset
+    pub input_border: Border = .Unset
+    pub header_border: Border = .Unset
+    pub header_lines_border: Border = .Unset
+    pub footer_border: Border = .Unset
+    pub border_label: Label = .{}
+    pub list_label: Label = .{}
+    pub input_label: Label = .{}
+    pub header_label: Label = .{}
+    pub footer_label: Label = .{}
+
+    // List
+    pub cycle: bool = false
+    pub highlight_line: bool = false
+    pub wrap: bool = false
+    pub wrap_word: bool = false
+    pub wrap_sign: Option<str> = .None
+    pub multi_line: bool = true
+    pub keep_right: bool = false
+    pub hscroll: bool = true
+    pub hscroll_off: u64 = 10
+    pub scroll_off: u64 = 3
+    pub freeze_left: u64 = 0
+    pub freeze_right: u64 = 0
+    pub gap: u64 = 0
+    /// Signs are none until given; `finish` fills in the usual ones for those marked so.
+    pub gap_line: Option<str> = .None
+    pub ellipsis: Option<str> = .None
+    pub scrollbar: Option<str> = .None
+    /// Filled in by `finish`.
+    pub pointer: Option<str> = .None
+    /// Filled in by `finish`.
+    pub marker: Option<str> = .None
+    /// For the top, middle and bottom of an item with several lines. Filled in by `finish`.
+    pub marker_multi: Vec<str> = []
+    pub gutter: Option<str> = .None
+    pub gutter_raw: Option<str> = .None
+
+    // Input section
+    pub prompt: str = "> "
+    pub info: InfoStyle = .Default
+    pub info_prefix: str = ""
+    pub info_command: str = ""
+    pub ghost: str = ""
+    pub separator: Option<str> = .None
+    /// One frame per character; empty for no spinner.
+    pub spinner: Option<str> = .None
+    pub filepath_word: bool = false
+
+    // Header, footer and preview
+    pub header: Vec<str> = []
+    pub header_lines: u64 = 0
+    pub header_first: bool = false
+    pub footer: Vec<str> = []
+    pub preview: Preview = .{}
+    pub preview2: Preview = .{}
+}
+
+@derive(Show)
+pub struct Usage { pub message: str }
+
+/// Numbers that may be out of range until the last argument is read, since a later one can replace them.
+@derive(Copy) priv struct Numbers {
+    priv header_lines: i64
+    priv hscroll_off: i64
+    priv scroll_off: i64
+    priv tabstop: i64
+    priv freeze_left: i64
+    priv freeze_right: i64
+    priv history_limit: i64
+    priv checks_jump_labels: bool
+}
+
+priv fn default_criteria(scheme: bff.match.SchemeName) -> Vec<bff.match.Criterion> {
+    match scheme {
+        .Default => [.Score, .Length],
+        .Path => [.Score, .Pathname, .Length],
+        .History => [.Score],
+    }
+}
+
+priv fn parse_scheme(name: str) -> bff.match.SchemeName fails { Usage } {
+    match std.text.ascii_lower_str(name) {
+        "default" => .Default,
+        "path" => .Path,
+        "history" => .History,
+        _ => fail Usage { message: "invalid scoring scheme: ${std.text.ascii_lower_str(name)} (expected: default|path|history)" },
+    }
+}
+
+priv fn parse_tiebreak(text: str) -> Vec<bff.match.Criterion> fails { Usage } {
+    let criteria: Vec<bff.match.Criterion> = [.Score]
+    let has_index = false
+    for name in std.text.ascii_lower_str(text).split(",") {
+        let criterion: Option<bff.match.Criterion> = match name {
+            "index" => .None,
+            "chunk" => .Some(.Chunk),
+            "length" => .Some(.Length),
+            "begin" => .Some(.Begin),
+            "end" => .Some(.End),
+            "pathname" => .Some(.Pathname),
+            _ => fail Usage { message: "invalid sort criterion: $name" },
+        }
+        let is_repeated = if criterion is .Some(c) { criteria.contains(c) } else { has_index }
+        if is_repeated { fail Usage { message: "duplicate sort criteria: $name" } }
+        if has_index { fail bad("index should be the last criterion") }
+        if criterion is .Some(c) { criteria.push(c) } else { has_index = true }
+    }
+    if criteria.len() > 4 { fail Usage { message: "at most 3 tiebreaks are allowed: $text" } }
+    criteria
+}
+
+priv fn parse_nth(text: str) -> Vec<bff.fields.Range> fails { Usage } {
+    if bff.fields.parse_ranges(text) is .Some(ranges) { ranges } else { fail Usage { message: "invalid format: $text" } }
+}
+
+priv fn parse_template(text: [u8]) -> bff.fields.Template fails { Usage } {
+    if bff.fields.Template.parse(text) is .Some(template) { return template }
+    let shown = std.text.from_utf8_lossy(text)
+    let is_list = !shown.is_empty() && text.all({ c => (c >= '0' && c <= '9') || c == ',' || c == '-' || c == '.' })
+    fail Usage { message: if is_list { "invalid format: $shown" } else { "template should include at least 1 placeholder: $shown" } }
+}
+
+priv fn parse_walker(text: str) -> WalkerKinds fails { Usage } {
+    let kinds = WalkerKinds { files: false, dirs: false, hidden: false, follow: false }
+    for word in std.text.ascii_lower_str(text).split(",") {
+        match word {
+            "file" => kinds.files = true,
+            "dir" => kinds.dirs = true,
+            "hidden" => kinds.hidden = true,
+            "follow" => kinds.follow = true,
+            "" => {},
+            _ => fail Usage { message: "invalid walker option: $word" },
+        }
+    }
+    if !kinds.files && !kinds.dirs { fail bad("at least one of 'file' or 'dir' should be specified") }
+    kinds
+}
+
+/// The lines of a header; a final newline adds none.
+priv fn header_lines(text: str) -> Vec<str> {
+    let end = if text.ends_with("\n") { text.len() - 1 } else { text.len() }
+    text[..end].clone().split("\n")
+}
+
+priv fn add_expected(mut o: Options, text: str) fails { Usage } {
+    for expected in move parse_triggers(text, "key names required")? {
+        o.expect.retain { e => e.trigger != expected.trigger }
+        o.expect.push(expected)
+    }
+}
+
+priv fn open_history(path: str, limit: i64) -> bff.history.History needs { std.sys.Fs } fails { Usage } {
+    bff.history.History.open(path, limit.to_u64()) catch {
+        std.sys.IoError { kind: .Denied, .. } => fail Usage { message: "permission denied: $path" },
+        std.sys.IoError { .. } => fail Usage { message: "invalid history file: $path" },
+    }
+}
+
+/// `--style`.
+priv fn apply_style(mut o: Options, preset: str) fails { Usage } {
+    let lower = std.text.ascii_lower_str(preset)
+    let is_full = preset == "full" || preset.starts_with("full:")
+    if lower != "default" && lower != "minimal" && !is_full { fail Usage { message: "unsupported style preset: $preset" } }
+    let is_minimal = lower == "minimal"
+    o.default_border = if is_full && preset.len() > 5 { Border.parse(preset[5..])? } else { .Rounded }
+    let section: Border = if is_full { o.default_border } else { .Unset }
+    let preview: Border = if is_minimal { .Line } else { o.default_border }
+    // The list has no line of its own; the whole finder takes it instead.
+    if section != .Line { o.list_border = section } else { o.border = .Line }
+    o.input_border = section
+    o.header_border = section
+    o.footer_border = if is_minimal { .Line } else { section }
+    o.preview.window.border = preview
+    o.preview2.window.border = preview
+    o.preview.window.info = !is_minimal
+    o.preview2.window.info = !is_minimal
+    o.info = if is_full { .InlineRight } else { .Default }
+    o.theme.set(.Gutter, Style {})
+    let nothing: Option<str> = if is_minimal { .Some("") } else { .None }
+    o.separator = nothing.clone()
+    o.scrollbar = nothing
+    if is_minimal { o.gutter = .Some(" ") }
+    o.highlight_line = is_full
+}
+
+priv fn parse_search_option(mut o: Options, mut a: Arguments, name: str) -> bool fails { Usage } {
+    match name {
+        "-x" | "--extended" => o.query.extended = true,
+        "+x" | "--no-extended" => o.query.extended = false,
+        "-e" | "--exact" => o.query.exact = true,
+        "+e" | "--no-exact" => o.query.exact = false,
+        "--extended-exact" => {
+            o.query.exact = true
+            o.query.extended = true
+        },
+        "-q" | "--query" => o.initial_query = a.bytes("query string required")?,
+        "-f" | "--filter" => o.filter = .Some(a.bytes("query string required")?),
+        "--literal" => o.query.normalize = false,
+        "--no-literal" => o.query.normalize = true,
+        "--smart-case" => o.query.case = .Smart,
+        "-i" | "--ignore-case" => o.query.case = .Ignore,
+        "+i" | "--no-ignore-case" => o.query.case = .Respect,
+        "--algo" => o.greedy = match a.text("algorithm required (v1|v2)")? {
+            "v1" => true,
+            "v2" => false,
+            _ => fail bad("invalid algorithm (expected: v1 or v2)"),
+        },
+        "--scheme" => {
+            let scheme = parse_scheme(a.text("scoring scheme required (default|path|history)")?)?
+            o.scheme = .Some(scheme)
+            o.criteria = default_criteria(scheme)
+        },
+        "--tiebreak" => o.criteria = parse_tiebreak(a.text("sort criterion required")?)?,
+        "-d" | "--delimiter" => o.delimiter = bff.fields.Delimiter.parse(a.bytes("delimiter required")?),
+        "-n" | "--nth" => o.nth = parse_nth(a.text("nth expression required")?)?,
+        "--with-nth" => {
+            let text = a.text("nth expression required")?
+            o.with_nth = .Some(parse_template(text)?)
+            o.with_nth_text = text
+        },
+        "--accept-nth" => o.accept_nth = .Some(parse_template(a.text("nth expression required")?)?),
+        "--id-nth" => o.id_nth = parse_nth(a.text("nth expression required")?)?,
+        "--no-id-nth" => o.id_nth = [],
+        "-s" | "--sort" => o.sort = a.optional_number(1)? > 0,
+        "+s" | "--no-sort" => o.sort = false,
+        "--enabled" | "--no-phony" => o.disabled = false,
+        "--disabled" | "--phony" => o.disabled = true,
+        "--raw" => o.raw = true,
+        "--no-raw" => o.raw = false,
+        "--track" => o.track = true,
+        "--no-track" => o.track = false,
+        "--tac" => o.tac = true,
+        "--no-tac" => o.tac = false,
+        "--tail" => {
+            let n = a.number("number of items to keep required")?
+            if n <= 0 { fail bad("number of items to keep must be a positive integer") }
+            o.tail = n.to_u64()
+        },
+        "--no-tail" => o.tail = 0,
+        "--sync" => o.sync = true,
+        "--no-sync" | "--async" => o.sync = false,
+        "--threads" => {
+            let n = a.number("number of threads required")?
+            if n < 0 { fail bad("--threads must be a positive integer") }
+            o.threads = n.to_u64()
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn parse_input_output(mut o: Options, mut a: Arguments, name: str) -> bool needs { std.sys.Fs } fails { Usage } {
+    match name {
+        "--read0" => o.read0 = true,
+        "--no-read0" => o.read0 = false,
+        "--print0" => o.print0 = true,
+        "--no-print0" => o.print0 = false,
+        "--print-query" => o.print_query = true,
+        "--no-print-query" => o.print_query = false,
+        "--ansi" => o.ansi = true,
+        "--no-ansi" => o.ansi = false,
+        "-1" | "--select-1" => o.select_1 = true,
+        "+1" | "--no-select-1" => o.select_1 = false,
+        "-0" | "--exit-0" => o.exit_0 = true,
+        "+0" | "--no-exit-0" => o.exit_0 = false,
+        "--expect" => add_expected(mut o, a.text("key names required")?)?,
+        "--no-expect" => o.expect = [],
+        "-m" | "--multi" => o.multi = std.num.max(a.optional_number(UNLIMITED.to_i64())?, 0).to_u64(),
+        "+m" | "--no-multi" => o.multi = 0,
+        "--bind" => parse_binds(mut o.binds, a.text("bind expression required")?, o.default_border)?,
+        "--toggle-sort" => {
+            let keys = parse_triggers(a.text("key name required")?, "key name required")?
+            if keys.any({ k => k.trigger != keys[0].trigger }) || keys.is_empty() { fail bad("multiple keys specified") }
+            set_bind(mut o.binds, keys[0].trigger, [.ToggleSort])
+        },
+        "--with-shell" => o.with_shell = a.text("shell command and flags required")?,
+        "--tty-default" => o.tty_default = a.text("tty device name required")?,
+        "--no-tty-default" => o.tty_default = "",
+        "--force-tty-in" => o.force_tty_in = true,
+        "--no-force-tty-in" => o.force_tty_in = false,
+        "--walker" => o.walker = parse_walker(a.text("walker options required [file][,dir][,follow][,hidden]")?)?,
+        "--walker-root" => o.walker_roots = a.directories()?,
+        "--walker-skip" => {
+            o.walker_skip = a.text("directory names to ignore required")?.split(",")
+            o.walker_skip.retain { dir => !dir.is_empty() }
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn parse_history(mut o: Options, mut a: Arguments, mut n: Numbers, name: str) -> bool needs { std.sys.Fs } fails { Usage } {
+    match name {
+        "--history" => o.history = .Some(open_history(a.text("history file path required")?, n.history_limit)?),
+        "--no-history" => o.history = .None,
+        "--history-size" => {
+            n.history_limit = a.number("history max size required")?
+            if n.history_limit < 1 { fail bad("history max must be a positive integer") }
+            if std.mem.take(mut o.history) is .Some(history) {
+                history.limit = n.history_limit.to_u64()
+                o.history = .Some(history)
+            }
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Colours, the height and what surrounds the finder.
+priv fn parse_window_option(mut o: Options, mut a: Arguments, name: str) -> bool fails { Usage } {
+    match name {
+        "--color" => {
+            let spec = a.optional()? ?? ""
+            if spec.is_empty() { o.theme = Theme.empty() }
+            else if o.theme.apply(spec)? is .Some(base) { o.base_theme = .Some(base) }
+        },
+        "+c" | "--no-color" => {
+            o.theme = BaseTheme.NoColor.theme()
+            o.base_theme = .Some(.NoColor)
+        },
+        "+2" | "--no-256" => o.theme = BaseTheme.Base16.theme(),
+        "--style" => apply_style(mut o, a.text("preset name required: [default|minimal|full[:BORDER_STYLE]]")?)?,
+        "--black" => o.black = true,
+        "--no-black" => o.black = false,
+        "--bold" => o.bold = true,
+        "--no-bold" => o.bold = false,
+        "--unicode" => o.unicode = true,
+        "--no-unicode" => o.unicode = false,
+        "--ambidouble" => o.ambiguous_double = true,
+        "--no-ambidouble" => o.ambiguous_double = false,
+        "--no-mouse" => o.mouse = false,
+        "--clear" => o.clear_on_exit = true,
+        "--no-clear" => o.clear_on_exit = false,
+        "--height" => {
+            o.height = .Some(Height.parse(a.text("height required: [~][-]HEIGHT[%]")?)?)
+            o.popup_after_height = false
+        },
+        "--no-height" => o.height = .None,
+        "--min-height" => {
+            let text = a.text("minimum height required: HEIGHT[+]")?
+            o.min_height_grows = text.ends_with("+")
+            let digits = if o.min_height_grows { text[..text.len() - 1].clone() } else { text }
+            let lines = bff.fields.parse_int(digits) ?? -1
+            if lines < 0 { fail bad("minimum height must be a non-negative integer") }
+            o.min_height = lines.to_u64()
+            if lines == 0 { o.min_height_grows = false }
+        },
+        "--tmux" | "--popup" => {
+            o.popup = .Some(Popup.parse(a.optional()? ?? "center")?)
+            o.popup_after_height = true
+        },
+        "--no-tmux" | "--no-popup" => {
+            o.popup = .None
+            o.popup_after_height = false
+        },
+        "--layout" => o.layout = Layout.parse(a.text("layout required (default / reverse / reverse-list)")?)?,
+        "--reverse" => o.layout = .Reverse,
+        "--no-reverse" => o.layout = .Default,
+        "--margin" => o.margin = Margin.parse(a.text("margin required (TRBL / TB,RL / T,RL,B / T,R,B,L)")?, "margin")?,
+        "--no-margin" => o.margin = NO_MARGIN,
+        "--padding" => o.padding = Margin.parse(a.text("padding required (TRBL / TB,RL / T,RL,B / T,R,B,L)")?, "padding")?,
+        "--no-padding" => o.padding = NO_MARGIN,
+        _ => return false,
+    }
+    true
+}
+
+priv fn parse_list_option(mut o: Options, mut a: Arguments, mut n: Numbers, name: str) -> bool fails { Usage } {
+    match name {
+        "--cycle" => o.cycle = true,
+        "--no-cycle" => o.cycle = false,
+        "--highlight-line" => o.highlight_line = true,
+        "--no-highlight-line" => o.highlight_line = false,
+        "--wrap" => {
+            if a.optional()? is .Some(mode) {
+                if mode != "char" && mode != "word" { fail Usage { message: "invalid wrap mode: $mode (expected: char or word)" } }
+                o.wrap_word = mode == "word"
+            }
+            o.wrap = true
+        },
+        "--no-wrap" => {
+            o.wrap = false
+            o.wrap_word = false
+        },
+        "--wrap-word" => {
+            o.wrap = true
+            o.wrap_word = true
+        },
+        "--no-wrap-word" => o.wrap_word = false,
+        "--wrap-sign" => o.wrap_sign = .Some(a.text("wrap sign required")?),
+        "--multi-line" => o.multi_line = true,
+        "--no-multi-line" => o.multi_line = false,
+        "--keep-right" => o.keep_right = true,
+        "--no-keep-right" => o.keep_right = false,
+        "--hscroll" => o.hscroll = true,
+        "--no-hscroll" => o.hscroll = false,
+        "--hscroll-off" => n.hscroll_off = a.number("hscroll offset required")?,
+        "--scroll-off" => n.scroll_off = a.number("scroll offset required")?,
+        "--freeze-left" => n.freeze_left = a.number("number of fields required")?,
+        "--freeze-right" => n.freeze_right = a.number("number of fields required")?,
+        "--tabstop" => n.tabstop = a.number("tab stop required")?,
+        "--gap" => o.gap = std.num.max(a.optional_number(1)?, 0).to_u64(),
+        "--no-gap" => o.gap = 0,
+        "--gap-line" => o.gap_line = a.optional()?,
+        "--no-gap-line" => o.gap_line = .Some(""),
+        "--ellipsis" => o.ellipsis = .Some(a.line("ellipsis string required")?),
+        "--scrollbar" => o.scrollbar = a.optional()?,
+        "--no-scrollbar" => o.scrollbar = .Some(""),
+        "--jump-labels" => {
+            o.jump_labels = a.text("label characters required")?
+            n.checks_jump_labels = true
+        },
+        "--gutter" => o.gutter = .Some(a.line("gutter character required")?),
+        "--gutter-raw" => o.gutter_raw = .Some(a.line("gutter character for raw mode required")?),
+        "--pointer" => o.pointer = .Some(a.line("pointer sign required")?),
+        "--marker" => o.marker = .Some(a.line("marker sign required")?),
+        "--marker-multi-line" => o.marker_multi = parse_marker_multi(a.line("marker sign for multi-line entries required")?)?,
+        _ => return false,
+    }
+    true
+}
+
+priv fn parse_input_section(mut o: Options, mut a: Arguments, name: str) -> bool fails { Usage } {
+    match name {
+        "--no-input" => o.no_input = true,
+        "--prompt" => o.prompt = a.text("prompt string required")?,
+        "--info" => {
+            let (style, prefix) = parse_info(a.text("info style required")?)?
+            o.info = style
+            o.info_prefix = prefix
+        },
+        "--no-info" => o.info = .Hidden,
+        "--inline-info" => {
+            o.info = .Inline
+            o.info_prefix = INLINE_PREFIX
+        },
+        "--no-inline-info" => o.info = .Default,
+        "--info-command" => o.info_command = a.text("info command required")?,
+        "--no-info-command" => o.info_command = "",
+        "--spinner" => o.spinner = .Some(a.line("spinner characters required")?),
+        "--no-spinner" => o.spinner = .Some(""),
+        "--separator" => o.separator = .Some(a.text("separator character required")?),
+        "--no-separator" => o.separator = .Some(""),
+        "--ghost" => o.ghost = a.text("ghost text required")?,
+        "--filepath-word" => o.filepath_word = true,
+        "--no-filepath-word" => o.filepath_word = false,
+        _ => return false,
+    }
+    true
+}
+
+priv fn parse_header_option(mut o: Options, mut a: Arguments, mut n: Numbers, name: str) -> bool fails { Usage } {
+    match name {
+        "--header" => o.header = header_lines(a.text("header string required")?),
+        "--no-header" => o.header = [],
+        "--header-lines" => n.header_lines = a.number("number of header lines required")?,
+        "--no-header-lines" => n.header_lines = 0,
+        "--header-first" => o.header_first = true,
+        "--no-header-first" => o.header_first = false,
+        "--footer" => o.footer = header_lines(a.text("footer string required")?),
+        "--no-footer" => o.footer = [],
+        _ => return false,
+    }
+    true
+}
+
+/// A border option without a value draws the default border.
+priv fn optional_border(mut a: Arguments, usual: Border) -> Border fails { Usage } {
+    if a.optional()? is .Some(name) { Border.parse(name)? } else { usual }
+}
+
+priv fn parse_border_option(mut o: Options, mut a: Arguments, name: str) -> bool fails { Usage } {
+    let usual = o.default_border
+    match name {
+        "--border" => o.border = optional_border(mut a, usual)?,
+        "--no-border" => o.border = .None,
+        "--list-border" => {
+            let given = a.optional()?
+            if given is .Some(style) && style == "line" { fail bad("list border cannot be 'line'") }
+            o.list_border = if given is .Some(style) { Border.parse(style)? } else if usual == .Line { .Rounded } else { usual }
+        },
+        "--no-list-border" => o.list_border = .None,
+        "--input-border" => o.input_border = optional_border(mut a, usual)?,
+        "--no-input-border" => o.input_border = .None,
+        "--header-border" => o.header_border = optional_border(mut a, usual)?,
+        "--no-header-border" => o.header_border = .None,
+        "--header-lines-border" => o.header_lines_border = optional_border(mut a, usual)?,
+        "--no-header-lines-border" => o.header_lines_border = .Unset,
+        "--footer-border" => o.footer_border = optional_border(mut a, usual)?,
+        "--no-footer-border" => o.footer_border = .None,
+        _ => return false,
+    }
+    true
+}
+
+/// `--X-label`, `--X-label-pos` and `--no-X-label`, where `prefix` is `X-label`.
+priv fn parse_label(mut label: Label, mut a: Arguments, name: str, prefix: str) -> bool fails { Usage } {
+    if name == "--$prefix" { label.text = a.text(if prefix == "border-label" || prefix == "list-label" { "label required" } else { "${prefix.replace("-", " ")} required" })? }
+    else if name == "--no-$prefix" { label.text = "" }
+    else if name == "--$prefix-pos" {
+        parse_label_position(mut label, a.text("${prefix.replace("-", " ")} position required (positive or negative integer or 'center')")?)?
+    } else { return false }
+    true
+}
+
+priv fn parse_section_label(mut o: Options, mut a: Arguments, name: str) -> bool fails { Usage } {
+    parse_label(mut o.border_label, mut a, name, "border-label")?
+        || parse_label(mut o.list_label, mut a, name, "list-label")?
+        || parse_label(mut o.input_label, mut a, name, "input-label")?
+        || parse_label(mut o.header_label, mut a, name, "header-label")?
+        || parse_label(mut o.footer_label, mut a, name, "footer-label")?
+}
+
+/// `name` is that of the first pane's option, also for `--preview2...`.
+priv fn parse_preview_option(mut p: Preview, mut a: Arguments, name: str, pane: Pane, usual: Border) -> bool fails { Usage } {
+    match name {
+        "--preview" => p.command = a.text("preview command required")?,
+        "--no-preview" => p.command = "",
+        "--preview-window" => {
+            let layout = if pane == .First { "preview window layout required: [up|down|left|right|next][,SIZE[%]]" } else { "preview2 window layout required: [SIZE[%]]" }
+            let text = a.text("$layout[,border-STYLE][,wrap][,cycle][,hidden][,+SCROLL[OFFSETS][/DENOM]][,~HEADER_LINES][,default]")?
+            p.window = std.mem.replace(mut p.window, PreviewWindow {}).with(text, pane, usual)?
+        },
+        "--preview-border" => p.window.border = optional_border(mut a, usual)?,
+        "--no-preview-border" => p.window.border = .None,
+        "--preview-wrap-sign" => p.wrap_sign = .Some(a.text("preview wrap sign required")?),
+        _ => return parse_label(mut p.label, mut a, name, "preview-label")?,
+    }
+    true
+}
+
+priv fn parse_task(mut o: Options, mut a: Arguments, name: str) -> bool fails { Usage } {
+    o.task = .Some(match name {
+        "--bash" => .Bash,
+        "--zsh" => .Zsh,
+        "-h" | "--help" => .Help,
+        "--version" => .Version,
+        "--man" => .Man,
+        "--compat" => .Compat,
+        "--doctor" => .Doctor,
+        "--link" => .Link(a.text("directory for the fzf link required")?),
+        _ => return false,
+    })
+    true
+}
+
+/// `-fQUERY`, `-d,`, `-n2` and `-s1`: the value follows the letter directly.
+priv fn parse_attached(mut o: Options, word: [u8]) fails { Usage } {
+    let value = if word.len() > 2 { word[2..].to_vec() } else { [] }
+    if word.starts_with(b"-q") { o.initial_query = value }
+    else if word.starts_with(b"-f") { o.filter = .Some(value) }
+    else if word.starts_with(b"-d") { o.delimiter = bff.fields.Delimiter.parse(value) }
+    else if word.starts_with(b"-n") { o.nth = parse_nth(utf8(value)?)? }
+    else if word.starts_with(b"-s") { o.sort = true }
+    else if word.starts_with(b"-m") { o.multi = std.num.max(integer(utf8(value)?)?, 0).to_u64() }
+    else { fail Usage { message: "unknown option: ${std.text.from_utf8_lossy(word)}" } }
+}
+
+priv fn parse_one(mut o: Options, mut a: Arguments, mut n: Numbers, name: str) needs { std.sys.Fs } fails { Usage } {
+    if name == "--" || parse_task(mut o, mut a, name)? || parse_search_option(mut o, mut a, name)?
+        || parse_input_output(mut o, mut a, name)? || parse_history(mut o, mut a, mut n, name)?
+        || parse_window_option(mut o, mut a, name)? || parse_list_option(mut o, mut a, mut n, name)?
+        || parse_input_section(mut o, mut a, name)? || parse_header_option(mut o, mut a, mut n, name)?
+        || parse_border_option(mut o, mut a, name)? || parse_section_label(mut o, mut a, name)? || parse_unsupported(mut a, name)? { return }
+    let usual = o.default_border
+    let is_second = name.starts_with("--preview2") || name.starts_with("--no-preview2")
+    let known = if is_second {
+        parse_preview_option(mut o.preview2, mut a, name.replace("preview2", "preview"), .Second, usual)?
+    } else {
+        parse_preview_option(mut o.preview, mut a, name, .First, usual)?
+    }
+    if !known { parse_attached(mut o, name)? }
+}
+
+priv fn Numbers.of(o: Options) -> Numbers {
+    Numbers {
+        header_lines: o.header_lines.to_i64()
+        hscroll_off: o.hscroll_off.to_i64()
+        scroll_off: o.scroll_off.to_i64()
+        tabstop: o.tabstop.to_i64()
+        freeze_left: o.freeze_left.to_i64()
+        freeze_right: o.freeze_right.to_i64()
+        history_limit: (if o.history is .Some(history) { history.limit } else { bff.history.DEFAULT_LIMIT }).to_i64()
+        checks_jump_labels: false
+    }
+}
+
+priv fn store_numbers(mut o: Options, n: Numbers) fails { Usage } {
+    if n.header_lines < 0 { fail bad("header lines must be a non-negative integer") }
+    if n.hscroll_off < 0 { fail bad("hscroll offset must be a non-negative integer") }
+    if n.scroll_off < 0 { fail bad("scroll offset must be a non-negative integer") }
+    if n.tabstop < 1 { fail bad("tab stop must be a positive integer") }
+    if o.jump_labels.is_empty() { fail bad("empty jump labels") }
+    if n.freeze_left < 0 || n.freeze_right < 0 { fail bad("number of fields to freeze must be a non-negative integer") }
+    let is_ascii = std.bytes.of_str(o.jump_labels).all { b => b >= ' ' && b <= '~' }
+    if n.checks_jump_labels && !is_ascii { fail bad("non-ascii jump labels are not allowed") }
+    o.header_lines = std.num.min(n.header_lines, MOST_CELLS).to_u64()
+    o.hscroll_off = n.hscroll_off.to_u64()
+    o.scroll_off = n.scroll_off.to_u64()
+    o.tabstop = n.tabstop.to_u64()
+    o.freeze_left = n.freeze_left.to_u64()
+    o.freeze_right = n.freeze_right.to_u64()
+}
+
+/// Applies one source of options. Later options override earlier ones.
+priv fn apply(mut o: Options, move words: Vec<std.bytes.Bytes>) needs { std.sys.Fs } fails { Usage } {
+    let a = Arguments { words, at: 0, value: .None }
+    let n = Numbers.of(o)
+    while a.at < a.words.len() {
+        let word = a.words[a.at].view_of().to_vec()
+        let equals = std.bytes.find_byte(word, 0, word.len(), '=')
+        if word.view_of().starts_with(b"--") && equals < word.len() {
+            a.value = .Some(word[equals + 1..].to_vec())
+            word.truncate(equals)
+        }
+        if (try std.text.from_utf8_slice(word)) is .Ok(name) {
+            parse_one(mut o, mut a, mut n, name)?
+        } else {
+            parse_attached(mut o, word)?
+        }
+        if a.value is .Some(value) {
+            fail Usage { message: "unexpected value for ${std.text.from_utf8_lossy(word)}: ${std.text.from_utf8_lossy(value)}" }
+        }
+        a.at += 1
+    }
+    store_numbers(mut o, n)?
+}
+
+/// The options of a command line alone, without the environment and the file system.
+pub fn parse(move words: Vec<std.bytes.Bytes>) -> Options fails { Usage } {
+    provide { std.sys.Fs.Empty } {
+        let o = Options {}
+        apply(mut o, words)?
+        finish(move o)?
+    }
+}
+
+/// Whether the input is ready only once a command bound to `start` has run.
+priv fn loads_on_start(o: Options) -> bool {
+    if o.actions_for(.Event(.Start)) is .Some(actions) {
+        return actions.any { action => action is .Reload { .. } | .Transform { background: false, .. } }
+    }
+    false
+}
+
+/// Options from `$$FZF_DEFAULT_OPTS_FILE`, then `$$FZF_DEFAULT_OPTS`, then the command line.
+pub fn load(move words: Vec<std.bytes.Bytes>) -> Options needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Usage } {
+    let o = Options {}
+    // Has to work with broken defaults, as it reports them.
+    if words.len() == 1 && std.bytes.eq(words[0], "--doctor") {
+        o.task = .Some(.Doctor)
+        return o
+    }
+    if std.sys.Env.var_non_empty("NO_COLOR") is .Some(_) {
+        o.theme = BaseTheme.NoColor.theme()
+        o.base_theme = .Some(.NoColor)
+    }
+    o.ambiguous_double = (std.sys.Env.var("RUNEWIDTH_EASTASIAN") ?? "") == "1"
+    if std.sys.Env.var_non_empty("FZF_DEFAULT_OPTS_FILE") is .Some(path) {
+        let text = std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => fail Usage { message: "$$FZF_DEFAULT_OPTS_FILE: can't read $path" },
+        }
+        apply_defaults(mut o, text, path)?
+    }
+    apply_defaults(mut o, std.bytes.of_str(std.sys.Env.var("FZF_DEFAULT_OPTS") ?? ""), "$$FZF_DEFAULT_OPTS")?
+    apply(mut o, words)?
+    // Without piped input the lines are most likely file names.
+    if o.scheme is .None && o.criteria.is_empty() && !loads_on_start(o) && std.sys.Stdio.is_tty(0) { o.scheme = .Some(.Path) }
+    finish(move o)?
+}
+
+/// `source` tells the user where a mistake is.
+priv fn apply_defaults(mut o: Options, text: [u8], source: str) needs { std.sys.Fs } fails { Usage } {
+    try { apply(mut o, split_words(text)?)? } catch { Usage { message } => fail Usage { message: "$source: $message" } }
+}

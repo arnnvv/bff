@@ -1,0 +1,182 @@
+/// Ported from `TestReplacePlaceholder`, `TestParsePlaceholder` and `TestQuoteEntry` in fzf's
+/// `terminal_test.go`; the last tests are bff's own.
+namespace bff.child
+
+priv fn item(text: str) -> Item { Item { text: std.bytes.of_str(text), index: .Some(0) } }
+
+priv fn stripped(text: str) -> Item { Item { text: bff.ansi.strip(text), index: .Some(0) } }
+
+priv const FIRST: str = "  foo'bar \x1b[31mbaz\x1b[m"
+
+priv fn one() -> Context { Context { current: .Some(stripped(FIRST)), selected: [stripped(FIRST)], query: std.bytes.of_str("query") } }
+
+priv fn two() -> Context {
+    let items = [stripped("foo'bar \x1b[31mbaz\x1b[m"), stripped("FOO'BAR \x1b[31mBAZ\x1b[m")]
+    Context { current: .Some(items[0].clone()), selected: items.to_vec(), query: std.bytes.of_str("query 'string'") }
+}
+
+priv fn literal(text: str) -> bff.fields.Delimiter { .Literal(std.bytes.of_str(text)) }
+
+priv fn check(template: str, delimiter: bff.fields.Delimiter, context: Context, expected: str) needs { std.os.Libc } fails { Failed } {
+    let command = expand(template, sh(), delimiter, context)?
+    assert text_of(command.text) == expected
+    assert command.files.is_empty()
+}
+
+test "placeholders for items and the query" {
+    provide { std.os.Libc } {
+        let raw = Context { current: .Some(item(FIRST)), selected: [item(FIRST)] }
+        check("echo {}", .Blank, raw, "echo '  foo'\\''bar \x1b[31mbaz\x1b[m'")?
+        check("echo {..}", .Blank, raw, "echo 'foo'\\''bar \x1b[31mbaz\x1b[m'")?
+        check("echo {}", .Blank, one(), "echo '  foo'\\''bar baz'")?
+        check("echo {r}", .Blank, one(), "echo   foo'bar baz")?
+        check("echo {r..}", .Blank, one(), "echo foo'bar baz")?
+        check("echo {}", .Blank, two(), "echo 'foo'\\''bar baz'")?
+        check("echo {..}", .Blank, one(), "echo 'foo'\\''bar baz'")?
+        check("echo {} {q}", .Blank, one(), "echo '  foo'\\''bar baz' 'query'")?
+        check("echo {+}{q}{+}", .Blank, two(),
+            "echo 'foo'\\''bar baz' 'FOO'\\''BAR BAZ''query '\\''string'\\''''foo'\\''bar baz' 'FOO'\\''BAR BAZ'")?
+        check("echo {}{q}{}", .Blank, two(), "echo 'foo'\\''bar baz''query '\\''string'\\''''foo'\\''bar baz'")?
+        check("echo {1}/{2}/{2,1}/{-1}/{-2}/{}/{..}/{n.t}/\\{}/\\{1}/\\{q}/{3}", .Blank, one(),
+            "echo 'foo'\\''bar'/'baz'/'bazfoo'\\''bar'/'baz'/'foo'\\''bar'/'  foo'\\''bar baz'/'foo'\\''bar baz'/{n.t}/{}/{1}/{q}/''")?
+        check("echo {1}/{2}/{-1}/{-2}/{..}/{n.t}/\\{}/\\{1}/\\{q}/{3}", .Blank, two(),
+            "echo 'foo'\\''bar'/'baz'/'baz'/'foo'\\''bar'/'foo'\\''bar baz'/{n.t}/{}/{1}/{q}/''")?
+        let both = "echo 'foo'\\''bar' 'FOO'\\''BAR'/'baz' 'BAZ'/'baz' 'BAZ'/'foo'\\''bar' 'FOO'\\''BAR'/'foo'\\''bar baz' 'FOO'\\''BAR BAZ'/{n.t}/{}/{1}/{q}/'' ''"
+        check("echo {+1}/{+2}/{+-1}/{+-2}/{+..}/{n.t}/\\{}/\\{1}/\\{q}/{+3}", .Blank, two(), both)?
+        check("echo {1}/{2}/{-1}/{-2}/{..}/{n.t}/\\{}/\\{1}/\\{q}/{3}", .Blank, Context { force_plus: true, ..two() }, both)?
+    }
+}
+
+test "placeholders with a delimiter" {
+    provide { std.os.Libc } {
+        check("echo {s1}", literal("'"), one(), "echo '  foo'")?
+        check("echo {s2}", literal("'"), one(), "echo 'bar baz'")?
+        check("echo {s}", literal("'"), one(), "echo '  foo'\\''bar baz'")?
+        check("echo {s..}", literal("'"), one(), "echo '  foo'\\''bar baz'")?
+        check("echo {}/{1}/{2}", literal("'"), one(), "echo '  foo'\\''bar baz'/'foo'/'bar baz'")?
+        let words = bff.fields.Delimiter.parse("\\w+")
+        check("echo {s1}", words, one(), "echo '  '")?
+        check("echo {s2}", words, one(), "echo ''\\'''")?
+        check("echo {s3}", words, one(), "echo ' '")?
+        check("echo {}/{1}/{3}/{2..3}", bff.fields.Delimiter.parse("[oa]+"), one(), "echo '  foo'\\''bar baz'/'f'/'r b'/''\\''bar b'")?
+    }
+}
+
+test "placeholders without a match" {
+    provide { std.os.Libc } {
+        let none = Context {}
+        check("echo {}/{+}", .Blank, none, "echo /")?
+        check("echo {}/{+}", .Blank, Context { selected: [stripped(FIRST)] }, "echo /'  foo'\\''bar baz'")?
+        // The stand-in item that keeps a preview with {q} running.
+        let stand_in = Context { current: .Some(Item.none()), selected: [Item.none()], query: std.bytes.of_str("x") }
+        check("{} {+} {n} {1} {q}", .Blank, stand_in, "'' '' '' '' 'x'")?
+    }
+}
+
+priv fn seven() -> Context {
+    let items = [item("${n}a ${n}b ${n}c ${n}d ${n}e ${n}f") for n in 1..=7]
+    Context {
+        current: .Some(items[0].clone()), matched: items.clone(), selected: items,
+        query: std.bytes.of_str("sample query"), prompt: std.bytes.of_str("prompt"), action: "backward-delete-char-eof",
+    }
+}
+
+priv fn each(make: u64 -> str) -> str { std.text.join([make(n) for n in 1..=7u64], " ") }
+
+test "placeholder flags and ranges" {
+    provide { std.os.Libc } {
+        let all = each({ n => "'${n}a ${n}b ${n}c ${n}d ${n}e ${n}f'" })
+        let whole = "'1a 1b 1c 1d 1e 1f'"
+        for (template, expected) in [
+            ("{}", whole.clone()), ("{+}", all.clone()), ("{*}", all.clone()), ("{n}", "0"), ("{+n}", "0 0 0 0 0 0 0"),
+            ("$${nr} $${rn}", "$${nr} $${rn}"),
+            ("{..}", whole.clone()), ("{1..}", whole.clone()), ("{..2}", "'1a 1b'"), ("{1..2}", "'1a 1b'"), ("{-2..-1}", "'1e 1f'"),
+            ("{1}", "'1a'"), ("{1..1}", "'1a'"), ("{-6}", "'1a'"),
+            ("{1,2}", "'1a 1b'"), ("{1,2,4}", "'1a 1b 1d'"), ("{1,2..4}", "'1a 1b 1c 1d'"), ("{1..2,-4..-3}", "'1a 1b 1c 1d'"),
+            ("{+1}", each({ n => "'${n}a'" })), ("{+-1}", each({ n => "'${n}f'" })),
+            ("{s1}", "'1a '"), ("{+s1..2}", each({ n => "'${n}a ${n}b '" })),
+            ("{q}", "'sample query'"), ("{fzf:query}", "'sample query'"),
+            ("{fzf:action} {fzf:prompt}", "backward-delete-char-eof 'prompt'"),
+            ("\\{}", "{}"), ("\\{q}", "{q}"), ("\\{fzf:query}", "{fzf:query}"), ("\\{fzf:action}", "{fzf:action}"),
+            ("\\{++}", "{++}"), ("{++}", all.clone()),
+            // Parts of the query.
+            ("{q:1}", "'sample'"), ("{q:2..}", "'query'"), ("{q:s1}", "'sample '"), ("{q:..}", "'sample query'"), ("{q:3}", "''"),
+            // Not placeholders, or invalid ranges, which lose their flags.
+            ("{q:}", "{q:}"), ("{x}", "{x}"), ("{fzf:x}", "{fzf:x}"), ("{", "{"), ("a}{", "a}{"), ("{ }", "{ }"),
+            ("{0}", "{0}"), ("{+0}", "{0}"), ("{q:0}", "{q:0}"), ("{1..2..3}", "{1..2..3}"),
+            ("\\\\{}", "\\{}"), ("{{}}", "{$whole}"),
+        ] {
+            check(template, .Blank, seven(), expected)?
+        }
+    }
+}
+
+test "placeholders written to files" {
+    provide { std.os.Libc } {
+        let numbers = "0\n0\n0\n0\n0\n0\n0\n"
+        for (template, expected) in [
+            ("{f}", "1a 1b 1c 1d 1e 1f\n"), ("{rf}", "1a 1b 1c 1d 1e 1f\n"), ("{nf}", "0\n"), ("{+nf}", numbers.clone()),
+            ("{+rnf}", numbers.clone()), ("{+rfn}", numbers.clone()), ("{+nrf}", numbers.clone()), ("{+nfr}", numbers.clone()), ("{+frn}", numbers.clone()), ("{+fnr}", numbers.clone()),
+            ("{f1}", "1a\n"), ("{fr1}", "1a\n"),
+            ("{+f}", std.text.join(["${n}a ${n}b ${n}c ${n}d ${n}e ${n}f\n" for n in 1..=7u64], "")),
+            ("{+sf1..2}", "1a 1b \n2a 2b \n3a 3b \n4a 4b \n5a 5b \n6a 6b \n7a 7b \n"),
+        ] {
+            let command = expand(template, sh(), .Blank, seven())?
+            assert command.files.len() == 1
+            let path = command.files[0]
+            assert text_of(command.text) == if template.contains("r") { path } else { "'$path'" }
+            let content = std.bytes.Bytes.new()
+            std.os.read_file(path, mut content)?
+            assert text_of(content) == expected
+            remove_files(command.files)
+            assert (try std.os.read_file(path, mut content)) is .Err(_)
+        }
+        let nul = expand("{+f}", sh(), .Blank, Context { print0: true, ..two() })?
+        let content = std.bytes.Bytes.new()
+        std.os.read_file(nul.files[0], mut content)?
+        remove_files(nul.files)
+        assert text_of(content) == "foo'bar baz\0FOO'BAR BAZ\0"
+        assert (try expand("{f}", Shell { temp_dir: "/nonexistent", ..sh() }, .Blank, one())) is .Err(_)
+    }
+}
+
+priv fn quoted(word: str, quoting: Quoting) -> str {
+    let out: Vec<u8> = []
+    push_quoted(mut out, word, quoting)
+    text_of(out)
+}
+
+test "quoting" {
+    for (word, expected) in [
+        ("", "''"), ("'", "''\\'''"), ("\"", "'\"'"), ("\\", "'\\'"), ("$$HOME", "'$$HOME'"), ("'$$HOME'", "''\\''$$HOME'\\'''"),
+        ("`x`", "'`x`'"), ("a\nb", "'a\nb'"), ("C:\\Program Files (x86)\\", "'C:\\Program Files (x86)\\'"),
+    ] {
+        assert quoted(word, .Posix) == expected
+    }
+    assert quoted("it's \\ \"q\"", .Fish) == "'it\\'s \\\\ \"q\"'"
+    assert quoted("it's \\ \"q\"", .Nushell) == "\"it's \\\\ \\\"q\\\"\""
+    assert shell_of("/usr/bin/fish", ["-c"], "").quoting == .Fish
+    assert shell_of("nu", ["-c"], "").quoting == .Nushell
+}
+
+test "what a template needs" {
+    assert needs("echo") == Needs { any: false, selection: false, matched: false, query: false }
+    assert needs("\\{+}") == Needs { any: false, selection: false, matched: false, query: false }
+    assert needs("{+1} {q}") == Needs { any: true, selection: true, matched: false, query: true }
+    assert needs("{*f}") == Needs { any: true, selection: false, matched: true, query: false }
+    assert !needs("{}").can_run(false, 0, false)
+    assert !needs("{+}").can_run(false, 0, false)
+    assert needs("{+}").can_run(false, 1, false)
+    assert needs("{}").can_run(false, 1, true)
+    assert needs("{q}{}").can_run(false, 0, false)
+    assert needs("echo").can_run(false, 0, false)
+}
+
+test "invalid UTF-8 stays as it is" {
+    let bytes = b"a\xff b'\xc3".to_vec()
+    let context = Context { current: .Some(Item { text: bytes.clone(), index: .Some(3) }), query: bytes }
+    provide { std.os.Libc } {
+        assert expand("{} {q} {n}", sh(), .Blank, context)?.text == b"'a\xff b'\\''\xc3' 'a\xff b'\\''\xc3' 3".to_vec()
+        assert expand("{2}", sh(), .Blank, context)?.text == b"'b'\\''\xc3'".to_vec()
+    }
+}

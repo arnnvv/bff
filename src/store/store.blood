@@ -1,0 +1,269 @@
+/// The input, as an append-only list of immutable chunks of whole records.
+namespace bff.store
+
+/// Bytes after the last record that a scan may read.
+pub const PAD: u64 = 64
+/// The size at which a chunk is closed. With its padding and first separator it fills 64 KiB.
+pub const CHUNK: u64 = 65536 - PAD - 2
+
+/// Records `first..first + lines` of the input. `text` is a separator, then each record followed by a
+/// separator, then `PAD` zero bytes.
+pub struct Chunk {
+    pub first: u64
+    pub lines: u64
+    pub is_ascii: bool
+    /// Empty if the chunk is packed.
+    priv text: Vec<u8>
+    priv packed: Vec<u8>
+    priv size: u64
+}
+
+/// The records in `text`, which starts with a separator and has another one after each record.
+pub fn Chunk.new(move text: Vec<u8>, first: u64, separator: u8) -> Chunk {
+    let lines = std.bytes.count_byte(text.view_of()[1..], separator)
+    let is_ascii = std.bytes.find_non_ascii(text, 0, text.len()) == text.len()
+    text.resize_u8(text.len() + PAD, 0)
+    Chunk { first, lines, is_ascii, size: text.len(), text, packed: [] }
+}
+
+/// Where the records end in the text, which is also where the last separator ends.
+pub fn Chunk.end(c: Chunk) -> u64 { c.size - PAD }
+
+/// The text, unpacked into `buffer` if need be.
+pub fn Chunk.text_in(c: Chunk, mut buffer: Vec<u8>) -> [u8] from { c, buffer } {
+    if c.packed.is_empty() { return c.text.view_of() }
+    if buffer.len() < 65536 + SLACK { buffer.resize_u8(65536 + SLACK, 0) }
+    unpack(c.packed, mut buffer.slice_mut(0, buffer.len()))
+    buffer.view_of()[..c.size]
+}
+
+/// What `text_in` returns for a chunk that isn't packed.
+pub fn Chunk.raw(c: Chunk) -> [u8] { c.text.view_of() }
+
+/// A smaller copy, if it is worth it.
+pub fn Chunk.packed(c: Chunk, mut packer: Packer) -> Option<Chunk> {
+    if !c.packed.is_empty() || c.size > 65535 { return .None }
+    let packed = packer.pack(c.text)
+    if packed.len() > c.size / 8 * 7 { return .None }
+    .Some(Chunk { first: c.first, lines: c.lines, is_ascii: c.is_ascii, size: c.size, text: [], packed: packed.to_vec() })
+}
+
+/// Where the record that starts at `from` ends.
+pub fn record_end(text: [u8], from: u64, end: u64, separator: u8) -> u64 { std.bytes.find_byte(text, from, end, separator) }
+
+/// The start of the record that is `count` records after the one at `from`.
+@overflow(wrap)
+pub fn skip_records(text: [u8], from: u64, count: u64, end: u64, separator: u8) -> u64 {
+    let at = from
+    let left = count
+    // A block with fewer separators than we look for can't contain the last one.
+    while at + 64 <= end {
+        let here = (std.simd.u8x64.load(text, at) == separator).bitmask().popcount()
+        if here >= left { break }
+        left -= here
+        at += 64
+    }
+    for _ in 0..left { at = record_end(text, at, end, separator) + 1 }
+    at
+}
+
+/// The chunks to search, frozen at one moment.
+@derive(Copy)
+pub struct Snapshot { pub sealed: u64, pub version: u64, pub total: u64, pub reading: bool }
+
+/// By default this many chunks stay as they are, and later ones get packed.
+pub const RAW_CHUNKS: u64 = 512
+
+priv struct Inner {
+    /// The first chunk, for `--header-lines`, once `chunks` has lost it.
+    head: Option<std.sync.Shared<Chunk>>
+    chunks: Row
+    /// The first chunk that nobody has tried to pack.
+    next_to_pack: u64
+    /// The records read since the last sealed chunk. Replaced by longer copies until it is sealed too.
+    tail: Option<std.sync.Shared<Chunk>>
+    total: u64
+    reading: bool
+    /// Rises with every change.
+    version: u64
+}
+
+/// Sealed chunks as `--with-nth` and `--ansi` show them.
+priv struct Rendered { rev: u64, chunks: Row }
+
+/// One input. A reload makes a new store.
+pub struct Store { pub input_rev: u64, pub separator: u8, priv raw_chunks: u64, priv inner: std.sync.Mutex<Inner>, priv rendered: std.sync.Mutex<Rendered> }
+
+pub fn Store.new(input_rev: u64, separator: u8, reading: bool, raw_chunks: u64) -> Store {
+    Store.hold(input_rev, separator, raw_chunks, Inner { head: .None, chunks: Row.new(0), next_to_pack: raw_chunks, tail: .None, total: 0, reading, version: 0 })
+}
+
+priv fn Store.hold(input_rev: u64, separator: u8, raw_chunks: u64, move inner: Inner) -> Store {
+    Store { input_rev, separator, raw_chunks, inner: std.sync.Mutex.new(move inner), rendered: std.sync.Mutex.new(Rendered { rev: 0, chunks: Row.new(0) }) }
+}
+
+/// The chunks that hold records from `first` on, up to chunk `last`, for as long as the caller wants them.
+/// `forget` and new input don't change it.
+pub fn Store.window(s: Store, first: u64, last: u64) -> Store {
+    let inner = s.inner.with { mut i: Inner =>
+        let from = i.find(first)
+        let chunks = Row.new(std.num.max(from, i.chunks.base))
+        for n in chunks.base..std.num.min(last + 1, i.chunks.next()) { chunks.push(i.chunks.share(n)) }
+        Inner { head: i.share(0), chunks, next_to_pack: std.u64.MAX, tail: share_chunk(i.tail), total: i.total, reading: i.reading, version: i.version }
+    }
+    Store.hold(s.input_rev, s.separator, s.raw_chunks, move inner)
+}
+
+pub fn Store.release(move s: Store) {
+    let Store { inner, rendered, .. } = move s
+    let Inner { head, chunks, tail, .. } = std.sync.Mutex.into_inner(move inner)
+    release_chunk(move head)
+    chunks.release()
+    release_chunk(move tail)
+    let Rendered { chunks: others, .. } = std.sync.Mutex.into_inner(move rendered)
+    others.release()
+}
+
+/// Adds a finished chunk, which takes the place of the tail.
+pub fn Store.seal(s: Store, move chunk: Chunk) {
+    let handle: Option<std.sync.Shared<Chunk>> = .Some(std.sync.Shared.new<Chunk>(move chunk))
+    s.inner.with { mut i: Inner =>
+        if handle is .Some(c) { i.total = std.sync.Shared.with<Chunk, u64>(c, { c: Chunk => c.first + c.lines }) }
+        i.chunks.push(std.mem.replace(mut handle, .None))
+        std.mem.swap(mut handle, mut i.tail)
+        i.version += 1
+    }
+    release_chunk(move handle)
+}
+
+/// Shows the records after the last sealed chunk.
+pub fn Store.set_tail(s: Store, move chunk: Chunk) {
+    let total = chunk.first + chunk.lines
+    let handle: Option<std.sync.Shared<Chunk>> = .Some(std.sync.Shared.new<Chunk>(move chunk))
+    s.inner.with { mut i: Inner =>
+        std.mem.swap(mut handle, mut i.tail)
+        i.total = total
+        i.version += 1
+    }
+    release_chunk(move handle)
+}
+
+/// Marks the end of the input.
+pub fn Store.finish(s: Store) {
+    s.inner.with { mut i: Inner =>
+        i.reading = false
+        i.version += 1
+    }
+}
+
+pub fn Store.snapshot(s: Store) -> Snapshot {
+    s.inner.with { mut i: Inner => Snapshot { sealed: i.chunks.next(), version: i.version, total: i.total, reading: i.reading } }
+}
+
+/// Chunk `n`, or the tail if `n` is the number of sealed chunks.
+priv fn Inner.share(i: Inner, n: u64) -> Option<std.sync.Shared<Chunk>> {
+    if n >= i.chunks.next() { share_chunk(i.tail) } else if n == 0 && i.chunks.base > 0 { share_chunk(i.head) } else { i.chunks.share(n) }
+}
+
+pub fn Store.chunk(s: Store, n: u64) -> Option<std.sync.Shared<Chunk>> { s.inner.with { mut i: Inner => i.share(n) } }
+
+/// The number of the sealed chunk that holds record `index`, or how many there are.
+priv fn Inner.find(i: Inner, index: u64) -> u64 {
+    if i.head is .Some(c) { if index < std.sync.Shared.with<Chunk, u64>(c, { c: Chunk => c.lines }) { return 0 } }
+    let low = i.chunks.base
+    let high = i.chunks.next()
+    while low < high {
+        let middle = (low + high) / 2
+        if i.chunks.end_of(middle) <= index { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+pub fn Store.find(s: Store, index: u64) -> u64 { s.inner.with { mut i: Inner => i.find(index) } }
+
+/// Drops the chunks that only hold records before `index`, except the first one.
+pub fn Store.forget(s: Store, index: u64) {
+    let old = Row.new(0)
+    let base = s.inner.with { mut i: Inner =>
+        let from = i.find(index)
+        if from <= i.chunks.base { return i.chunks.base }
+        if i.chunks.base == 0 { release_chunk(std.mem.replace(mut i.head, i.chunks.share(0))) }
+        let kept = i.chunks.share_from(from)
+        std.mem.swap(mut i.chunks, mut kept)
+        std.mem.swap(mut old, mut kept)
+        kept.release()
+        from
+    }
+    old.release()
+    let old_rendered = Row.new(0)
+    s.rendered.with { mut r: Rendered =>
+        if base <= r.chunks.base { return }
+        let kept = r.chunks.share_from(base)
+        std.mem.swap(mut r.chunks, mut kept)
+        std.mem.swap(mut old_rendered, mut kept)
+        kept.release()
+    }
+    old_rendered.release()
+}
+
+/// How many chunks wait to be packed.
+pub fn Store.unpacked(s: Store) -> u64 { s.inner.with { mut i: Inner => i.chunks.next().saturating_sub(std.num.max(i.next_to_pack, i.chunks.base)) } }
+
+/// Packs one chunk. False if none needs it.
+pub fn Store.pack_one(s: Store, mut packer: Packer) -> bool {
+    let n = s.inner.with { mut i: Inner =>
+        let n = std.num.max(i.next_to_pack, i.chunks.base)
+        if n >= i.chunks.next() { return std.u64.MAX }
+        i.next_to_pack = n + 1
+        n
+    }
+    if n == std.u64.MAX { return false }
+    // Gone if `forget` was faster.
+    let .Some(chunk) = move s.chunk(n) else { return true }
+    let packed = std.sync.Shared.with<Chunk, Option<Chunk>>(chunk, { c: Chunk => c.packed(mut packer) })
+    std.sync.Shared.release<Chunk>(move chunk)
+    let handle: Option<std.sync.Shared<Chunk>> = if move packed is .Some(c) { .Some(std.sync.Shared.new<Chunk>(move c)) } else { return true }
+    s.inner.with { mut i: Inner => i.chunks.swap(n, mut handle) }
+    release_chunk(move handle)
+    true
+}
+
+/// Sealed chunk `n` as revision `rev` of the display options shows it, if somebody has rendered it.
+pub fn Store.rendered_chunk(s: Store, n: u64, rev: u64) -> Option<std.sync.Shared<Chunk>> {
+    s.rendered.with { mut r: Rendered => if r.rev == rev { r.chunks.share(n) } else { .None } }
+}
+
+/// Whether to pack sealed chunk `n`.
+pub fn Store.packs(s: Store, n: u64) -> bool { n >= s.raw_chunks }
+
+/// Keeps a chunk for `rendered_chunk`, unless its revision is out of date.
+pub fn Store.keep_rendered(s: Store, n: u64, rev: u64, chunk: std.sync.Shared<Chunk>) {
+    let handle: Option<std.sync.Shared<Chunk>> = .Some(std.sync.Shared.share<Chunk>(chunk))
+    let old = Row.new(s.inner.with { mut i: Inner => i.chunks.base })
+    s.rendered.with { mut r: Rendered =>
+        if rev < r.rev { return }
+        if rev > r.rev {
+            std.mem.swap(mut old, mut r.chunks)
+            r.rev = rev
+        }
+        if n < r.chunks.base { return }
+        while r.chunks.next() <= n { r.chunks.push(.None) }
+        r.chunks.swap(n, mut handle)
+    }
+    release_chunk(move handle)
+    old.release()
+}
+
+/// The bytes of record `index` as they were read.
+pub fn Store.record(s: Store, index: u64) -> Option<Vec<u8>> {
+    let .Some(handle) = s.chunk(s.find(index)) else { return .None }
+    let record = std.sync.Shared.with<Chunk, Option<Vec<u8>>>(handle, { c: Chunk =>
+        if index < c.first || index >= c.first + c.lines { return .None }
+        let buffer: Vec<u8> = []
+        let text = c.text_in(mut buffer)
+        let from = skip_records(text, 1, index - c.first, c.end(), s.separator)
+        .Some(text[from..record_end(text, from, c.end(), s.separator)].to_vec())
+    })
+    std.sync.Shared.release<Chunk>(move handle)
+    record
+}

@@ -1,0 +1,378 @@
+/// The terminal: raw mode, the space bff draws in, reading input and restoring everything.
+///
+/// `std.os.term_exit_*` keeps the inverse of every mode that is set, so that a crash or a stop signal
+/// also leaves a clean terminal.
+namespace bff.ui
+
+priv layer TermExit: std.os.TermExitBridge, std.os.TermWaitBridge needs { std.os.Libc } {
+    fn enter_raw(input: i32, output: i32) -> i32 { std.os.term_exit_enter_raw(input, output) }
+    fn abort_enter() -> i32 { std.os.term_exit_abort_enter() }
+    fn write_owned_once(fd: i32, buf: [u8]) -> (i64, i32) { std.os.term_exit_write_owned_once(fd, buf) }
+    fn read_owned_once(fd: i32, mut buf: [u8]) -> (i64, i32) { std.os.term_exit_read_owned_once(fd, mut buf) }
+    fn take_resumed() -> i32 { std.os.term_exit_take_resumed() }
+    fn resume_err_for(fd: i32) -> i32 { std.os.term_exit_resume_err_for(fd) }
+    fn resume_err_for_wait(fd: i32, extra_fd: i32) -> i32 { std.os.term_exit_resume_err_for_wait(fd, extra_fd) }
+    fn wait_watch_tty(fd: i32, extra_fd: i32, owner_in: i32, owner_out: i32) -> i32 {
+        std.os.term_exit_wait_watch_tty(fd, extra_fd, owner_in, owner_out)
+    }
+}
+
+/// How long to wait for the terminal to tell where the cursor is.
+priv const REPLY_NS: u64 = 300_000_000
+/// How long the terminal may refuse output before bff gives up.
+priv const WRITE_MS: u64 = 2000
+/// The slot of `term_exit_set_prop_for` for the space of `--height`.
+priv const SPACE: i32 = 4
+
+@derive(Copy)
+pub struct TtyOptions {
+    /// Use the whole screen, on the alternate screen.
+    pub full: bool
+    pub mouse: bool
+    /// Leave the last screen when done, and do not clear what was there.
+    pub keep: bool
+}
+
+pub struct Tty {
+    pub fd: i32
+    pub path: str
+    pub columns: u64
+    /// Of the whole terminal.
+    pub terminal_rows: u64
+    /// Of the space that bff draws in.
+    pub rows: u64
+    pub options: TtyOptions
+    /// The terminal row that the space starts at, if known.
+    pub top: Option<u64>
+    /// Column of the text that the cursor was behind, to go back to.
+    priv start_column: u64
+    /// Bracketed paste was on already, as in a shell's line editor.
+    priv paste_was_on: bool
+    priv is_open: bool
+    /// The space is set aside, and the way to give it back is known.
+    priv has_space: bool
+    pub zoomed: bool
+    priv stream: terminal.InputStream
+    priv buffer: std.bytes.Bytes
+    /// Keys typed while waiting for a reply.
+    priv early: Vec<Input>
+}
+
+/// What the terminal sent, independent of the input buffer.
+@derive(Eq, Show)
+pub enum Input {
+    Key { code: u32, mods: u8, key: u32 }
+    Paste(Vec<u8>)
+    Mouse { kind: u8, button: u8, row: i64, column: i64, mods: u8 }
+}
+
+priv const TIOCGPGRP: u64 = 0x4004_7477
+
+/// The foreground process group of a terminal; 0 if it isn't the controlling one.
+priv fn tty_group(fd: std.os.Fd) -> u32 needs { std.os.Libc } {
+    let value = std.os.SockValue { bytes: [0; 128] }
+    try {
+        let _ = std.os.Libc.ioctl(fd.borrow().raw_fd(), TIOCGPGRP, mut value)?
+        std.os.SockValue.load_u32_le(value, 0)
+    } catch { std.os.Errno { .. } => 0 }
+}
+
+/// Opens `path` if it is the terminal whose foreground group is `group`.
+priv fn try_tty(path: str, group: u32) -> Option<std.os.Fd> needs { std.os.Libc } {
+    // O_NOCTTY, and O_NONBLOCK so that a dead terminal can't block.
+    let flags = std.os.O_RDWR | std.os.O_CLOEXEC | 0x20000
+    let probe = try { std.os.open(path, flags | std.os.O_NONBLOCK, 0)? } catch { std.os.Errno { .. } => { return .None } }
+    let is_ours = tty_group(probe) == group
+    std.os.close_quiet(move probe)
+    if !is_ours { return .None }
+    try { .Some(std.os.open(path, flags, 0)?) } catch { std.os.Errno { .. } => .None }
+}
+
+/// Opens the controlling terminal and tells its name. macOS can't wait for input on `/dev/tty`, but
+/// can on the same terminal under its own name.
+/// `device` is what `--tty-default` names; empty for the terminal of the standard streams.
+pub fn open_terminal(device: str) -> Option<(std.os.Fd, str)> needs { std.os.Libc, std.sys.Fs } {
+    if !device.is_empty() && device != "/dev/tty" {
+        let opened = try { Option<std.os.Fd>.Some(std.os.open(device, std.os.O_RDWR | std.os.O_CLOEXEC, 0)?) } catch { std.os.Errno { .. } => .None }
+        if move opened is .Some(fd) {
+            if (try std.os.term_winsize(fd.borrow().raw_fd())) is .Ok(_) { return .Some((move fd, device.clone())) }
+            std.os.close_quiet(move fd)
+        }
+    }
+    let general = try { std.os.open("/dev/tty", std.os.O_RDWR | std.os.O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => { return .None } }
+    if std.os.target() != .MacOs { return .Some((move general, "/dev/tty")) }
+    let group = tty_group(general)
+    std.os.close_quiet(move general)
+    if group == 0 { return .None }
+    for link in ["/dev/fd/2", "/dev/fd/1", "/dev/fd/0"] {
+        let name = try { std.os.physical_path(link)? } catch { std.os.Errno { .. } => { continue } }
+        if !name.starts_with("/dev/tty") || name == "/dev/tty" { continue }
+        if move try_tty(name, group) is .Some(fd) { return .Some((move fd, name)) }
+    }
+    let entries = try { std.sys.Fs.list("/dev")? } catch { _ => { return .None } }
+    for entry in entries {
+        if !entry.name.starts_with("ttys") || entry.name.len() < 7 { continue }
+        let name = "/dev/${entry.name}"
+        if move try_tty(name, group) is .Some(fd) { return .Some((move fd, name)) }
+    }
+    .None
+}
+
+pub fn Tty.new(fd: i32, path: str, move options: TtyOptions) -> Tty needs { std.os.Libc } {
+    let t = Tty {
+        fd, path: path.clone(), columns: 80, terminal_rows: 24, rows: 0, options, top: .None, start_column: 0
+        paste_was_on: false, is_open: false, has_space: false, zoomed: false
+        stream: terminal.input_stream(), buffer: std.bytes.Bytes.new(), early: []
+    }
+    t.measure()
+    t
+}
+
+/// Reads the size of the terminal; true if it changed.
+pub fn Tty.measure(mut t: Tty) -> bool needs { std.os.Libc } {
+    let size = try { std.os.term_winsize(t.fd)? } catch { std.os.Errno { .. } => { return false } }
+    let columns = if size.cols == 0 { 80 } else { size.cols.to_u64() }
+    let rows = if size.rows == 0 { 24 } else { size.rows.to_u64() }
+    let changed = columns != t.columns || rows != t.terminal_rows
+    t.columns = columns
+    t.terminal_rows = rows
+    changed
+}
+
+/// Sets a mode and remembers how to unset it.
+priv fn Tty.set_mode(t: Tty, on: [u8], off: [u8]) -> bool needs { std.os.Libc } { std.os.term_exit_step_for(t.fd, 1, on, off) == 0 }
+
+/// False if the terminal is gone or takes no output.
+pub fn Tty.write(t: Tty, bytes: [u8]) -> bool needs { std.os.Libc } {
+    bytes.is_empty() || std.os.term_exit_write_bounded(t.fd, bytes, WRITE_MS) == 0
+}
+
+/// Kitty and its kin report keys unambiguously when asked. Others are not asked, since a late answer
+/// would end up in the shell.
+priv fn has_kitty_keys() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("TMUX") is .Some(_) { return false }
+    let term = std.sys.Env.var("TERM") ?? ""
+    let program = std.sys.Env.var("TERM_PROGRAM") ?? ""
+    term.contains("kitty") || term.contains("ghostty") || term.starts_with("foot") || program == "WezTerm" || program == "ghostty"
+}
+
+/// Takes over the terminal. `rows_for` tells the rows to use out of those the terminal has.
+pub fn Tty.open(mut t: Tty, rows: u64) -> bool needs { std.os.Libc, std.sys.Env } {
+    let code = provide { TermExit } { std.os.term_enter(t.fd, t.fd) }
+    if code != 0 { return false }
+    t.is_open = true
+    // What a crash in the middle of a frame must undo.
+    let ok = t.set_mode(b"\x1b[?7h", b"\x1b[?2026l\x1b[?7h\x1b[0m\x1b[?25h")
+    if t.options.full {
+        ok = ok && t.set_mode(b"\x1b[?1049h\x1b[H\x1b[2J", b"\x1b[?1049l")
+        t.top = .Some(0)
+        t.rows = t.terminal_rows
+    } else {
+        ok = ok && t.reserve(rows)
+    }
+    if !t.paste_was_on { ok = ok && t.set_mode(b"\x1b[?2004h", b"\x1b[?2004l") }
+    if t.options.mouse && t.top is .Some(_) {
+        ok = ok && t.set_mode(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h", b"\x1b[?1006l\x1b[?1002l\x1b[?1000l")
+    }
+    if has_kitty_keys() { ok = ok && t.set_mode(b"\x1b[>1u", b"\x1b[<u") }
+    if !ok { t.close(b"") }
+    ok
+}
+
+/// Finds the cursor and makes room for `rows` rows below it.
+priv fn Tty.reserve(mut t: Tty, rows: u64) -> bool needs { std.os.Libc } {
+    if !t.write(b"\x1b[?2004$p\x1b[6n") { return false }
+    let place = t.await_place()
+    let row: Option<u64> = if place is .Some((row, _)) { .Some(row) } else { .None }
+    t.start_column = 0
+    let on = std.bytes.Bytes.new()
+    if place is .Some((_, column)) && column > 0 && !t.options.keep {
+        t.start_column = column
+        on.push_str("\n\x1b[G")
+        if row is .Some(at) { row = .Some(std.num.min(at + 1, t.terminal_rows - 1)) }
+    }
+    t.top = row
+    if !t.write(on) { return false }
+    t.make_room(rows)
+}
+
+/// With the cursor at the top of the space.
+priv fn Tty.make_room(mut t: Tty, rows: u64) -> bool needs { std.os.Libc } {
+    t.rows = std.num.clamp(rows, 1, t.terminal_rows)
+    let on = std.bytes.Bytes.new()
+    on.push_str(if t.options.keep { "\r" } else { "\r\x1b[J" })
+    for _ in 1..t.rows { on.push_byte('\n') }
+    if t.rows > 1 { on.push_str("\x1b[${t.rows - 1}A") }
+    on.push_str("\x1b7")
+    if t.top is .Some(top) { t.top = .Some(std.num.min(top, t.terminal_rows - t.rows)) }
+    t.set_space(on.view_of(), b"\x1b8\x1b[J")
+}
+
+/// Writes `on`, and has `off` written at the end instead of what was to be written before.
+priv fn Tty.set_space(mut t: Tty, on: [u8], off: [u8]) -> bool needs { std.os.Libc } {
+    // The library writes `on` only the first time.
+    if t.has_space && !t.write(on) { return false }
+    t.has_space = true
+    std.os.term_exit_set_prop_for(t.fd, SPACE, 1, on, off) == 0
+}
+
+/// Changes the height. The cursor must be at the top left of the space.
+pub fn Tty.resize(mut t: Tty, rows: u64) -> bool needs { std.os.Libc } {
+    if t.options.full || t.zoomed {
+        t.rows = t.terminal_rows
+        return t.write(b"\x1b[H\x1b[2J")
+    }
+    // Reflowing moves the text, and nobody tells where to. The mouse is off until it is known again.
+    if !t.write(b"\r\x1b[J\x1b[6n") { return false }
+    t.top = if t.await_place() is .Some((row, _)) { .Some(row) } else { .None }
+    t.make_room(rows)
+}
+
+/// Shows the space of `--height` on the alternate screen, or back.
+pub fn Tty.zoom(mut t: Tty, on: bool, rows: u64) -> bool needs { std.os.Libc } {
+    if t.options.full || t.zoomed == on { return true }
+    t.zoomed = on
+    if on {
+        t.rows = t.terminal_rows
+        t.top = .Some(0)
+        return t.write(b"\x1b[?1049h\x1b[H\x1b[2J")
+    }
+    t.write(b"\x1b[?1049l") && t.resize(rows)
+}
+
+/// Waits for the reply with the cursor's row and column, from 0.
+priv fn Tty.await_place(mut t: Tty) -> Option<(u64, u64)> needs { std.os.Libc } {
+    t.stream.cursor.form.expect_cpr = true
+    let deadline = std.perf.now_ns() + REPLY_NS
+    let place: Option<(u64, u64)> = .None
+    while place is .None {
+        let now = std.perf.now_ns()
+        if now >= deadline { break }
+        let ready = provide { TermExit } { std.os.term_wait(t.fd, (deadline - now).to_i64()) }
+        if ready < 0 && ready != -std.os.EINTR { break }
+        let events: Vec<Input> = []
+        if !t.read(mut events, mut place) { break }
+        t.early.append_move(move events)
+    }
+    t.stream.cursor.form.expect_cpr = false
+    place
+}
+
+/// When an unfinished escape sequence must be looked at again; 0 if there is none.
+pub fn Tty.deadline(t: Tty) -> u64 { t.stream.deadline }
+
+/// What was typed since the last call. `None` when the terminal is gone.
+pub fn Tty.input(mut t: Tty, readable: bool) -> Option<Vec<Input>> needs { std.os.Libc } {
+    let events = std.mem.take(mut t.early)
+    let place: Option<(u64, u64)> = .None
+    if readable {
+        if !t.read(mut events, mut place) { return .None }
+    } else {
+        t.decode(mut events, mut place)
+    }
+    .Some(events)
+}
+
+pub fn Tty.has_input(t: Tty) -> bool { !t.early.is_empty() }
+
+/// Whether Ctrl-C was typed while a command has bff waiting. Other keys are kept for later.
+pub fn Tty.interrupted(mut t: Tty) -> bool needs { std.os.Libc } {
+    if (provide { TermExit } { std.os.term_wait(t.fd, 0) }) & terminal.WAIT_INPUT == 0 { return false }
+    let events: Vec<Input> = []
+    let place: Option<(u64, u64)> = .None
+    if !t.read(mut events, mut place) { return true }
+    for i in 0..events.len() {
+        if events[i] is .Key { code: 'c', mods, .. } && mods & terminal.MOD_CTRL != 0 { return true }
+    }
+    t.early.append_move(move events)
+    false
+}
+
+/// False at the end of input or on errors.
+priv fn Tty.read(mut t: Tty, mut events: Vec<Input>, mut place: Option<(u64, u64)>) -> bool needs { std.os.Libc } {
+    let chunk: [u8; 4096] = [0; 4096]
+    let count = provide { TermExit } { std.os.term_read_once(t.fd, mut chunk) }
+    if count == 0 || (count < 0 && count != -std.os.EINTR.to_i64() && count != -std.os.EAGAIN.to_i64()) { return false }
+    if count > 0 { t.buffer.push_bytes(chunk[0..count.to_u64()]) }
+    t.decode(mut events, mut place)
+    true
+}
+
+/// `CSI row ; column R`, from 1.
+priv fn place_of(reply: [u8]) -> Option<(u64, u64)> {
+    let text = std.text.from_utf8_lossy(reply)
+    let from = text.find("[") ?? return .None
+    let to = text.find("R") ?? return .None
+    let middle = text.find(";") ?? return .None
+    if middle < from || to < middle { return .None }
+    let row = bff.fields.parse_int(text[from + 1..middle])?
+    let column = bff.fields.parse_int(text[middle + 1..to])?
+    if row < 1 || column < 1 { return .None }
+    .Some((row.to_u64() - 1, column.to_u64() - 1))
+}
+
+priv fn Tty.decode(mut t: Tty, mut events: Vec<Input>, mut place: Option<(u64, u64)>) {
+    loop {
+        let event = terminal.decode(mut t.stream, t.buffer.view_of(), std.perf.now_ns())
+        if event is .None { break }
+        if t.stream.cursor.last_is_cpr {
+            let span = t.stream.cursor.last_span
+            let from = span.off.to_u64()
+            place = place_of(t.buffer.view_of()[from..from + span.len.to_u64()])
+            continue
+        }
+        match event {
+            .Key { code, mods, kind, key, .. } => if kind != terminal.KEY_RELEASE {
+                let span = t.stream.cursor.last_span
+                let last: u8 = if span.len > 0 { t.buffer.view_of()[(span.off + span.len - 1).to_u64()] } else { 0 }
+                // The library takes Ctrl-H for Backspace, and Ctrl-J for Enter.
+                if code == terminal.KEY_BACKSPACE && last == 8 { events.push(.Key { code, mods: mods | terminal.MOD_CTRL, key }) }
+                else if code == terminal.KEY_ENTER && last == 10 { events.push(.Key { code: 'j', mods: mods | terminal.MOD_CTRL, key: 'j' }) }
+                else { events.push(.Key { code, mods, key }) }
+            },
+            .Paste { span } => {
+                let from = span.off.to_u64()
+                events.push(.Paste(t.buffer.view_of()[from..from + span.len.to_u64()].to_vec()))
+            },
+            .Mouse { kind, button, col, row, mods, .. } => if t.top is .Some(top) {
+                events.push(.Mouse { kind, button, row: row.to_i64() - if t.zoomed { 0 } else { top.to_i64() }, column: col.to_i64(), mods })
+            },
+            .Mode { mode: 2004, value: 1 } => t.paste_was_on = true,
+            _ => {},
+        }
+    }
+    terminal.compact_input(mut t.stream, mut t.buffer)
+}
+
+/// Gives the terminal back. `to_origin` moves the cursor to the top left of the space.
+pub fn Tty.close(mut t: Tty, to_origin: [u8]) needs { std.os.Libc } {
+    if !t.is_open { return }
+    t.is_open = false
+    if t.zoomed {
+        t.zoomed = false
+        let _ = t.write(b"\x1b[?1049l")
+        let _ = t.set_space(b"\r", b"\x1b8\x1b[J")
+    } else if !t.options.full {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(to_origin)
+        if t.options.keep {
+            bytes.push_str("\x1b8")
+        } else {
+            bytes.push_str("\r\x1b[J")
+            if t.start_column > 0 { bytes.push_str("\x1b[A\x1b[${t.start_column + 1}G") }
+        }
+        // The way back from here, instead of the one from the saved position.
+        let _ = t.set_space(bytes.view_of(), b"\x1b[0m")
+    }
+    let _ = std.os.term_leave(t.fd)
+    let _ = std.os.term_exit_finish_for(t.fd, 1)
+    t.has_space = false
+}
+
+/// Commands get a screen of their own if bff has only a part of this one. The terminal must be closed.
+pub fn Tty.lend(t: Tty, on: bool) needs { std.os.Libc } {
+    if !t.options.full { let _ = t.write(std.bytes.of_str(if on { "\x1b[?1049h\x1b[H" } else { "\x1b[?1049l" })) }
+}
+
+/// Whether the terminal was given back and taken again behind bff's back (Ctrl-Z from outside).
+pub fn take_resumed() -> bool needs { std.os.Libc } { std.os.term_exit_take_resumed() != 0 }

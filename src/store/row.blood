@@ -1,0 +1,48 @@
+/// A numbered list of shared chunks that loses its oldest ones.
+namespace bff.store
+
+/// Chunks `base..next()`.
+pub struct Row { pub base: u64, priv chunks: Vec<Option<std.sync.Shared<Chunk>>> }
+
+pub fn Row.new(base: u64) -> Row { Row { base, chunks: Vec.new_linear<Option<std.sync.Shared<Chunk>>>() } }
+
+pub fn Row.release(move r: Row) {
+    let Row { chunks, .. } = move r
+    chunks.drain_with({ move c => release_chunk(move c) })
+}
+
+pub fn release_chunk(move chunk: Option<std.sync.Shared<Chunk>>) {
+    if move chunk is .Some(c) { std.sync.Shared.release<Chunk>(move c) }
+}
+
+pub fn share_chunk(chunk: Option<std.sync.Shared<Chunk>>) -> Option<std.sync.Shared<Chunk>> {
+    if chunk is .Some(c) { .Some(std.sync.Shared.share<Chunk>(c)) } else { .None }
+}
+
+/// The number that the next chunk gets.
+pub fn Row.next(r: Row) -> u64 { r.base + r.chunks.len_linear() }
+
+pub fn Row.has(r: Row, n: u64) -> bool { n >= r.base && n < r.next() }
+
+pub fn Row.push(mut r: Row, move chunk: Option<std.sync.Shared<Chunk>>) { r.chunks.push_linear(move chunk) }
+
+pub fn Row.share(r: Row, n: u64) -> Option<std.sync.Shared<Chunk>> { if r.has(n) { share_chunk(r.chunks[n - r.base]) } else { .None } }
+
+/// Exchanges chunk `n`, if it is still there.
+pub fn Row.swap(mut r: Row, n: u64, mut chunk: Option<std.sync.Shared<Chunk>>) {
+    if !r.has(n) { return }
+    let at = n - r.base
+    std.mem.swap(mut chunk, mut r.chunks[at])
+}
+
+/// The record after chunk `n`, which must be there.
+pub fn Row.end_of(r: Row, n: u64) -> u64 {
+    if r.chunks[n - r.base] is .Some(c) { std.sync.Shared.with<Chunk, u64>(c, { c: Chunk => c.first + c.lines }) } else { 0 }
+}
+
+/// Handles on the chunks from number `n` on.
+pub fn Row.share_from(r: Row, n: u64) -> Row {
+    let out = Row.new(std.num.clamp(n, r.base, r.next()))
+    for i in out.base..r.next() { out.push(r.share(i)) }
+    out
+}

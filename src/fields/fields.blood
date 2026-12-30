@@ -1,0 +1,254 @@
+/// Splitting a line into fields and picking some of them (`--delimiter`, `--nth`, `--with-nth`).
+namespace bff.fields
+
+pub enum Delimiter {
+    /// Runs of spaces, tabs and newlines. Those before the first field belong to no field.
+    Blank
+    Literal { bytes: Vec<u8> }
+    Pattern { pike: regex.Pike }
+}
+
+pub struct Field {
+    /// Includes the delimiter that ends the field.
+    pub text: Vec<u32>
+    /// Position in the line, in characters.
+    pub start: u64
+}
+
+/// Fields `first..=last`, counted from 1, or from the end if negative.
+@derive(Copy, Eq, Show)
+pub struct Range { pub first: i64, pub last: i64 }
+
+/// How `--with-nth` builds the text to show and search.
+pub enum Template {
+    Fields { ranges: Vec<Range> }
+    Parts { parts: Vec<Part> }
+}
+
+pub enum Part {
+    Text { bytes: Vec<u8> }
+    /// `{n}`: the number of the line, from 0.
+    Index
+    Fields { ranges: Vec<Range> }
+}
+
+/// In Go, classes such as `\w` and `\s` hold only ASCII, and `\s` lacks the vertical tab.
+priv fn go_classes() -> regex.Unicode {
+    let properties = std.buf.new<u8>()
+    properties.push_str("0009..000A ; White_Space\n000C..000D ; White_Space\n0020 ; White_Space\n")
+    regex.Unicode { properties, ..regex.ascii() }
+}
+
+/// A single character, plain text, or else a regular expression. An invalid expression is plain text.
+pub fn Delimiter.parse(argument: [u8]) -> Delimiter {
+    let bytes: Vec<u8> = []
+    let at: u64 = 0
+    while at < argument.len() {
+        let tab = argument[at..].starts_with(b"\\t")
+        bytes.push(if tab { '\t' } else { argument[at] })
+        at += if tab { 2 } else { 1 }
+    }
+    let plain = !bytes.any { b => std.bytes.find_byte_opt(b"\\.+*?()|[]{}^$", b) is .Some(_) }
+    if plain || bff.text.decode(bytes).len() == 1 { return .Literal(bytes) }
+    try {
+        let parsed = regex.parse_runtime_with_unicode(std.text.from_utf8(bytes)?, go_classes())?
+        // Go has no lookaround, so to fzf such an expression is invalid.
+        if parsed.info().has_lookaround { return .Literal(bytes) }
+        .Pattern(regex.pike_from_parsed(parsed)?)
+    } catch {
+        std.Malformed { .. } => .Literal(bytes),
+        regex.Refused { .. } => .Literal(bytes),
+    }
+}
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' }
+
+priv fn push_field(mut out: Vec<Field>, bytes: [u8]) {
+    let start = if out.is_empty() { 0 } else { out[out.len() - 1].start + out[out.len() - 1].text.len() }
+    out.push(Field { text: bff.text.decode(bytes), start })
+}
+
+priv fn split_blank(line: [u8]) -> Vec<Field> {
+    let out: Vec<Field> = []
+    let at: u64 = 0
+    while at < line.len() && is_blank(line[at]) { at += 1 }
+    let start = at
+    while at < line.len() {
+        let from = at
+        while at < line.len() && !is_blank(line[at]) { at += 1 }
+        while at < line.len() && is_blank(line[at]) { at += 1 }
+        let text = bff.text.decode(line[from..at])
+        let len = text.len()
+        out.push(Field { text, start })
+        start += len
+    }
+    out
+}
+
+priv fn split_literal(line: [u8], delimiter: [u8]) -> Vec<Field> {
+    let out: Vec<Field> = []
+    if delimiter.is_empty() {
+        for c in bff.text.decode(line) { out.push(Field { text: [c], start: out.len() }) }
+        return out
+    }
+    let from: u64 = 0
+    loop {
+        let found = std.bytes.find(line, from, line.len(), delimiter)
+        if found == line.len() { break }
+        push_field(mut out, line[from..found + delimiter.len()])
+        from = found + delimiter.len()
+    }
+    // A delimiter at the end of the line leaves an empty last field.
+    push_field(mut out, line[from..])
+    out
+}
+
+priv fn split_pattern(line: [u8], pike: regex.Pike) -> Vec<Field> {
+    let out: Vec<Field> = []
+    // Go matches an invalid byte as if it were U+FFFD.
+    let text = bff.text.encode(bff.text.decode(line))
+    let bytes: [u8] = text
+    let from: u64 = 0
+    let work = pike.work()
+    let spans = regex.find_all_first_bytes(pike, mut work, bytes)
+    for i in 0..spans.len() {
+        let end = spans.get(i).hi
+        push_field(mut out, bytes[from..end])
+        from = end
+    }
+    if from < bytes.len() { push_field(mut out, bytes[from..]) }
+    out
+}
+
+pub fn split(line: [u8], delimiter: Delimiter) -> Vec<Field> {
+    match delimiter {
+        .Blank => split_blank(line),
+        .Literal(bytes) => split_literal(line, bytes),
+        .Pattern(pike) => split_pattern(line, pike),
+    }
+}
+
+/// Removes a delimiter from the end of the text.
+pub fn strip_delimiter(move text: Vec<u32>, delimiter: Delimiter) -> Vec<u32> {
+    match delimiter {
+        .Blank => text.truncate(text.len() - bff.text.trailing_spaces(text)),
+        .Literal(bytes) => {
+            let line = bff.text.encode(text)
+            if !bytes.is_empty() && std.bytes.ends_with(line, bytes) {
+                return bff.text.decode(line[..line.len() - bytes.len()])
+            }
+        },
+        .Pattern(pike) => {
+            let line = bff.text.encode(text)
+            let work = pike.work()
+            let spans = regex.find_all_first_bytes(pike, mut work, line)
+            if spans.len() > 0 {
+                let last = spans.get(spans.len() - 1)
+                if last.hi == line.len() { return bff.text.decode(line[..last.lo]) }
+            }
+        },
+    }
+    text
+}
+
+/// Go's `strconv.Atoi`.
+pub fn parse_int(text: str) -> Option<i64> {
+    let digits: view str = if text.starts_with("-") || text.starts_with("+") { text[1..] } else { text }
+    if digits.is_empty() || !std.bytes.of_str(digits).all({ b => b >= '0' && b <= '9' }) { return .None }
+    let signed: view str = if text.starts_with("+") { digits } else { text }
+    (try std.num.parse_i64(signed)).ok()
+}
+
+priv fn parse_range(text: str) -> Option<Range> {
+    let dots = text.find("..") ?? text.len()
+    let has_dots = dots < text.len()
+    let left: view str = text[..dots]
+    let right: view str = if has_dots { text[dots + 2..] } else { left }
+    let first = if has_dots && left.is_empty() { 1i64 } else { parse_int(left)? }
+    let last = if has_dots && right.is_empty() { -1i64 } else { parse_int(right)? }
+    if first == 0 || last == 0 { return .None }
+    if first < 0 && last > 0 { return .None }
+    .Some(Range { first, last })
+}
+
+/// Comma-separated ranges: `2`, `-1`, `2..`, `..-2`, `1..3`, `..`.
+pub fn parse_ranges(text: str) -> Option<Vec<Range>> {
+    let out: Vec<Range> = []
+    for item in text.split(",") { out.push(parse_range(item)?) }
+    .Some(out)
+}
+
+priv fn is_range_byte(b: u8) -> bool { b >= '0' && b <= '9' || b == ',' || b == '-' || b == '.' }
+
+/// `None` unless the text is a list of ranges, or has at least one `{ranges}` or `{n}` in it.
+pub fn Template.parse(argument: [u8]) -> Option<Template> {
+    if !argument.is_empty() && argument.all({ b => is_range_byte(b) }) {
+        return .Some(.Fields(parse_ranges(std.text.from_utf8_lossy(argument))?))
+    }
+    let parts: Vec<Part> = []
+    let text: Vec<u8> = []
+    let found = false
+    let at: u64 = 0
+    while at < argument.len() {
+        let end = at + 1
+        while end < argument.len() && is_range_byte(argument[end]) { end += 1 }
+        let is_index = argument[at..].starts_with(b"{n}")
+        let is_ranges = argument[at] == '{' && end > at + 1 && end < argument.len() && argument[end] == '}'
+        if !is_index && !is_ranges {
+            text.push(argument[at])
+            at += 1
+            continue
+        }
+        found = true
+        parts.push(.Text(std.mem.take(mut text)))
+        if is_index {
+            parts.push(.Index)
+            at += 3
+            continue
+        }
+        // fzf drops a placeholder with invalid ranges.
+        if parse_ranges(std.text.from_utf8_lossy(argument[at + 1..end])) is .Some(ranges) { parts.push(.Fields(ranges)) }
+        at = end + 1
+    }
+    if !found { return .None }
+    parts.push(.Text(text))
+    .Some(.Parts(parts))
+}
+
+/// One field per range, holding the text of all fields in the range.
+pub fn select(fields: [Field], ranges: [Range]) -> Vec<Field> {
+    let n = fields.len().to_i64()
+    let out: Vec<Field> = []
+    for range in ranges {
+        let first = std.num.max(if range.first < 0 { range.first + n + 1 } else { range.first }, 1)
+        let last = std.num.min(if range.last < 0 { range.last + n + 1 } else { range.last }, n)
+        let text: Vec<u32> = []
+        for i in first..=last { text.append_copy(fields[(i - 1).to_u64()].text) }
+        out.push(Field { text, start: if first <= last { fields[(first - 1).to_u64()].start } else { 0 } })
+    }
+    out
+}
+
+priv fn join(fields: [Field]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for field in fields { out.append_copy(field.text) }
+    out
+}
+
+pub fn Template.render(template: Template, line: [u8], delimiter: Delimiter, index: u64) -> Vec<u32> {
+    let fields = split(line, delimiter)
+    match template {
+        .Fields(ranges) => join(select(fields, ranges)),
+        .Parts(parts) => {
+            let out: Vec<u32> = []
+            for part in parts {
+                match part {
+                    .Text(bytes) => out.append_copy(bff.text.decode(bytes)),
+                    .Index => out.append_copy(bff.text.decode("$index")),
+                    .Fields(ranges) => out.append_copy(strip_delimiter(join(select(fields, ranges)), delimiter)),
+                }
+            }
+            out
+        },
+    }
+}

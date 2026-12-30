@@ -1,0 +1,89 @@
+/// Text with ANSI codes, ready to draw.
+namespace bff.ui
+
+priv fn color_of(color: bff.ansi.Color) -> bff.cli.Color {
+    match color {
+        .Default => .Default,
+        .Indexed { index } => .Index(index),
+        .Rgb { r, g, b } => .Rgb { red: r, green: g, blue: b },
+    }
+}
+
+pub fn pen_of(style: bff.ansi.Style) -> Pen {
+    let attributes: u16 = 0
+    if style.bold { attributes |= bff.cli.ATTR_BOLD }
+    if style.dim { attributes |= bff.cli.ATTR_DIM }
+    if style.italic { attributes |= bff.cli.ATTR_ITALIC }
+    if style.blink { attributes |= bff.cli.ATTR_BLINK }
+    if style.reverse { attributes |= bff.cli.ATTR_REVERSE }
+    if style.strike { attributes |= bff.cli.ATTR_STRIKETHROUGH }
+    if !(style.underline is .None) { attributes |= bff.cli.ATTR_UNDERLINE }
+    attributes |= match style.underline {
+        .Double => bff.cli.ATTR_UNDERLINE_DOUBLE,
+        .Curly => bff.cli.ATTR_UNDERLINE_CURLY,
+        .Dotted => bff.cli.ATTR_UNDERLINE_DOTTED,
+        .Dashed => bff.cli.ATTR_UNDERLINE_DASHED,
+        _ => 0,
+    }
+    Pen { fg: color_of(style.fg), bg: color_of(style.bg), line: color_of(style.underline_color), attributes }
+}
+
+/// `state` carries the colours over to the next line.
+pub fn Styled.parse(bytes: [u8], mut state: bff.ansi.State) -> Styled {
+    let parsed = bff.ansi.parse(bytes, mut state)
+    let spans = [Span { range: .{ from: span.start, to: span.end }, pen: pen_of(span.style) } for span in parsed.spans]
+    Styled { text: parsed.text, spans, matches: [], fields: [] }
+}
+
+pub fn Styled.of(text: str) -> Styled {
+    let state = bff.ansi.State {}
+    Styled.parse(std.bytes.of_str(text), mut state)
+}
+
+/// Lines whose colours continue on the next one.
+pub fn styled_lines(lines: [str]) -> Vec<Styled> {
+    let state = bff.ansi.State {}
+    let out: Vec<Styled> = []
+    for line in lines { out.push(Styled.parse(std.bytes.of_str(line), mut state)) }
+    out
+}
+
+/// Byte ranges of ranges of characters, which are in order. Each is widened to whole graphemes.
+pub fn byte_ranges(text: [u8], spans: [bff.engine.Span]) -> Vec<Range> {
+    let out: Vec<Range> = []
+    let at: u64 = 0
+    let character: u64 = 0
+    for span in spans {
+        while character < span.start && at < text.len {
+            at = next_character(text, at)
+            character += 1
+        }
+        let from = at
+        while character < span.end && at < text.len {
+            at = next_character(text, at)
+            character += 1
+        }
+        let to = from
+        while to < at { to = std.text.next_grapheme_bytes(text, to) }
+        if to > from { out.push(.{ from, to }) }
+    }
+    out
+}
+
+priv fn next_character(text: [u8], at: u64) -> u64 {
+    loop (next: u64 = at + 1) {
+        if next >= text.len || text[next] & 0xc0 != 0x80 { break next }
+        continue(next + 1)
+    }
+}
+
+/// The ranges of fields of a line, without blanks at their end.
+pub fn field_ranges(text: [u8], nth: [bff.fields.Range], delimiter: bff.fields.Delimiter) -> Vec<Range> {
+    let spans: Vec<bff.engine.Span> = []
+    for field in bff.fields.select(bff.fields.split(text, delimiter), nth) {
+        let end = field.start + field.text.len() - bff.text.trailing_spaces(field.text)
+        if end > field.start { spans.push(.{ start: field.start, end }) }
+    }
+    spans.sort_by_key({ span => span.start })
+    byte_ranges(text, spans)
+}

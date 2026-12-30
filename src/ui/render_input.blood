@@ -1,0 +1,257 @@
+/// Draws the prompt, the query and the info line.
+namespace bff.ui
+
+/// The visible part of the query on both sides of the cursor.
+priv struct Visible { priv before: Vec<u8>, priv after: Vec<u8>, priv before_width: i64, priv after_width: i64 }
+
+priv fn encoded(text: [u32]) -> Vec<u8> { std.bytes.of_str(bff.text.encode(text)) }
+
+priv fn width_of(text: [u8], tabstop: u64) -> i64 { bff.ansi.width(text, 0, tabstop).to_i64() }
+
+/// How many characters at the front must go for the rest to fit.
+priv fn overflow(text: [u32], room: u64, tabstop: u64) -> u64 {
+    let bytes = encoded(text)
+    let from = cut_left(bytes, .{ from: 0, to: bytes.len() }, tabstop, room)
+    bff.text.decode(bytes.view_of()[0..from]).len()
+}
+
+priv fn State.input_area(s: State) -> Area { s.windows.input ?? s.windows.list }
+
+priv fn State.query_room(s: State) -> i64 { std.num.max(s.input_area().width - s.prompt_width - 1, 1) }
+
+/// Scrolls the query so that the cursor stays visible. Call it before `render`.
+pub fn State.scroll_query(mut s: State) {
+    let room = s.query_room()
+    let least = overflow(s.editor.before(), room.to_u64(), s.o.tabstop)
+    let most = least + ((room - std.num.max(room - s.editor.cursor.to_i64(), 0)) / 2).to_u64()
+    s.scrolled = std.num.min(std.num.clamp(s.scrolled, least, most), s.editor.cursor)
+}
+
+priv fn State.visible_query(s: State) -> Visible {
+    let room = s.query_room()
+    let before = encoded(s.editor.text.view_of()[s.scrolled..s.editor.cursor])
+    let before_width = width_of(before, s.o.tabstop)
+    let after = encoded(s.editor.text.view_of()[s.editor.cursor..])
+    let left = std.num.max(room - before_width, 0).to_u64()
+    let shown = fit(after, .{ from: 0, to: after.len() }, 0, s.o.tabstop, left)
+    if shown.cut is .Some(at) { after.truncate(at) }
+    Visible { after_width: width_of(after, s.o.tabstop), before, after, before_width }
+}
+
+/// The row of the prompt (`line` 0) or of the info below or above it.
+pub fn State.input_line_row(s: State, line: i64) -> i64 {
+    let .Some(area) = s.windows.input else { return s.list_row(line) }
+    if s.o.layout is .Reverse { line } else { area.height - 1 - line }
+}
+
+/// Where the prompt and its info are: the first row on the screen, and the one after the last.
+pub fn State.input_place(s: State) -> (u64, u64) {
+    let area = s.input_area()
+    let lines = if s.windows.input is .Some(a) { a.height } else { s.input_rows_in_list() }
+    let first = area.top + s.input_line_row(0)
+    let last = area.top + s.input_line_row(std.num.max(lines, 1) - 1)
+    let from = std.num.clamp(std.num.min(first, last), 0, s.rows.to_i64())
+    (from.to_u64(), std.num.clamp(std.num.max(first, last) + 1, from, s.rows.to_i64()).to_u64())
+}
+
+/// Draws the prompt and its info again on a grid that shows older ones.
+pub fn State.redraw_input(s: State, mut g: Grid) {
+    let (from, to) = s.input_place()
+    let area = s.input_area()
+    for row in from..to { g.fill(row.to_i64(), area.left, area.width, area.pen) }
+    s.draw_input(mut g)
+}
+
+fn State.draw_input(s: State, mut g: Grid) {
+    let area = s.input_area()
+    if s.o.no_input || area.height == 0 { return }
+    let query = s.visible_query()
+    let a = area
+    a.move_to(s.input_line_row(0), 0)
+    s.draw_prompt(mut a, mut g)
+    a.column = s.prompt_width
+    let taken = query.before_width + query.after_width + 1
+    if query.before.is_empty() && query.after.is_empty() && !s.o.ghost.is_empty() {
+        let part = Area { width: std.num.min(a.width, s.prompt_width + s.query_room()), ..a }
+        part.print(mut g, std.bytes.of_str(s.o.ghost), s.palette.pen(.Ghost, .InputBg), s.o.tabstop)
+        taken = width_of(std.bytes.of_str(s.o.ghost), s.o.tabstop)
+    } else {
+        let pen = s.palette.pen(if s.o.disabled { .Disabled } else { .Input }, .InputBg)
+        if !s.o.disabled && (s.track_blocked || s.waiting) { pen = pen.with(bff.cli.ATTR_DIM) }
+        a.print(mut g, query.before, pen, s.o.tabstop)
+        a.print(mut g, query.after, pen, s.o.tabstop)
+    }
+    s.draw_info(mut g, area, s.prompt_width + taken)
+    if s.track_blocked || s.waiting { return }
+    let row = area.top + s.input_line_row(0)
+    let column = area.left + std.num.min(s.prompt_width + query.before_width, area.width - 1)
+    if row >= 0 && column >= 0 && row < s.rows.to_i64() && column < s.columns.to_i64() { g.cursor = .Some((row.to_u64(), column.to_u64())) }
+}
+
+/// The blanks at the end of the prompt are not underlined or reversed.
+priv fn State.draw_prompt(s: State, mut a: Area, mut g: Grid) {
+    let pen = s.palette.pen(.Prompt, .InputBg)
+    let text = s.prompt.text
+    let end = text.len()
+    while end > 0 && (text[end - 1] == ' ' || text[end - 1] == '\t') { end -= 1 }
+    a.print_styled(mut g, s.prompt, .{ from: 0, to: end }, Ink.plain(pen), 0, s.o.tabstop)
+    a.print_styled(mut g, s.prompt, .{ from: end, to: text.len() }, Ink.plain(Pen { attributes: 0, ..pen }), a.column.to_u64(), s.o.tabstop)
+}
+
+priv fn info_flag(on: bool, name: str, blocked: bool) -> str {
+    if !on { return "" }
+    if blocked { " +$name*" } else { " +$name" }
+}
+
+/// `12/345 (6)` and what is switched on.
+pub fn State.info_text(s: State) -> str {
+    if s.problem is .Some(message) { return "[$message]" }
+    if s.failed is .Some(command) && s.view.total == 0 { return "[Command failed: $command]" }
+    let out = "${s.view.matched}/${std.num.max(s.view.total, s.view.matched)}"
+    if s.o.multi == bff.cli.UNLIMITED { out.push(" (${s.selected.len()})") }
+    else if s.o.multi > 0 { out.push(" (${s.selected.len()}/${s.o.multi})") }
+    if s.o.shows_sort { out.push(if s.o.sort { " +S" } else { " -S" }) }
+    out.push(info_flag(s.tracking is .On, "T", s.track_blocked))
+    out.push(info_flag(s.tracking is .Current { .. }, "t", s.track_blocked))
+    if s.waiting { out.push(" (..)") }
+    out
+}
+
+/// The frame of the spinner to show and the width of all of them; 0 for no spinner.
+fn State.spinner(s: State) -> (Vec<u8>, i64) {
+    let frames = std.bytes.of_str(s.o.spinner ?? (if s.o.unicode { "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" } else { "-\\|/-\\|/" }))
+    let ranges: Vec<Range> = []
+    let width: u64 = 0
+    let at: u64 = 0
+    while at < frames.len() {
+        let to = std.text.next_grapheme_bytes(frames, at)
+        ranges.push(.{ from: at, to })
+        width = std.num.max(width, bff.ansi.width(frames.view_of()[at..to], 0, 1))
+        at = to
+    }
+    if ranges.is_empty() { return ([], 0) }
+    let range = ranges[s.spinner_frame % ranges.len()]
+    (frames.view_of()[range.from..range.to].to_vec(), width.to_i64())
+}
+
+priv fn State.draw_spinner(s: State, mut a: Area, mut g: Grid) {
+    let (frame, width) = s.spinner()
+    let from = a.column
+    if s.reading { a.print(mut g, frame, s.palette.pen(.Spinner, .InputBg), 1) }
+    a.column = from + width
+}
+
+priv fn State.draw_separator(s: State, mut a: Area, mut g: Grid, width: i64) {
+    if s.windows.separator && width > 0 {
+        let text = s.o.separator ?? (if s.o.unicode { "─" } else { "-" })
+        let from = a.column
+        draw_filler(mut a, mut g, text, width, s.palette.pen(.Separator, .InputBg), s.o.tabstop)
+        a.column = from + width
+    } else {
+        a.column += std.num.max(width, 0)
+    }
+}
+
+/// Cuts plain info with dots.
+priv fn trim_message(text: Styled, width: i64) -> Styled {
+    let room = std.num.max(width, 0).to_u64()
+    if text.text.len() <= room { return text.clone() }
+    let kept = text.text.view_of()[0..less(room, 2)].to_vec()
+    for _ in 0..std.num.min(room, 2) { kept.push('.') }
+    Styled.plain(move kept)
+}
+
+priv fn State.draw_info_text(s: State, mut a: Area, mut g: Grid, text: Styled, room: i64) {
+    let part = Area { width: std.num.min(a.column + std.num.max(room, 0), a.width), ..a }
+    part.print_styled(mut g, text, .{ from: 0, to: text.text.len() }, Ink.plain(s.palette.pen(.Info, .InputBg)), 0, s.o.tabstop)
+    a.column = part.column
+}
+
+/// `after` is the column after the query.
+priv fn State.draw_info(s: State, mut g: Grid, area: Area, after: i64) {
+    if area.width <= 1 { return }
+    let a = area
+    let plain = s.info is .None
+    let text = if s.info is .Some(info) { info.clone() } else { Styled.plain(std.bytes.of_str(s.info_text())) }
+    let width = width_of(text.text, s.o.tabstop)
+    let spinner = s.spinner().1
+    let spinner_room = if spinner > 0 { spinner + 1 } else { 0 }
+    match s.o.info {
+        .Hidden => s.draw_line_below(mut g, area),
+        .Default => {
+            a.move_to(s.input_line_row(1), 0)
+            if spinner > 0 {
+                s.draw_spinner(mut a, mut g)
+                a.column += 1
+            }
+            s.draw_info_and_line(mut a, mut g, text, width, plain, 0)
+        },
+        .Inline => {
+            a.move_to(s.input_line_row(0), after)
+            s.draw_info_prefix(mut a, mut g)
+            s.draw_info_and_line(mut a, mut g, text, width, plain, spinner)
+        },
+        .Right => {
+            a.move_to(s.input_line_row(1), 0)
+            let room = area.width - 1 - if s.reading { spinner_room } else { 0 }
+            let text = if plain { trim_message(text, room) } else { text.clone() }
+            let fill = area.width - width_of(text.text, s.o.tabstop) - 2
+            if s.reading && spinner > 0 {
+                if fill >= spinner_room { s.draw_separator(mut a, mut g, fill - spinner_room); a.column += 1 }
+                s.draw_spinner(mut a, mut g)
+                a.column += 1
+            } else if fill >= 0 {
+                s.draw_separator(mut a, mut g, fill)
+                a.column += 1
+            }
+            s.draw_info_text(mut a, mut g, text, room)
+        },
+        .InlineRight => {
+            a.move_to(s.input_line_row(0), after)
+            if s.o.info_prefix.is_empty() {
+                a.column = std.num.max(after, area.width - width - spinner_room - 1)
+                if spinner > 0 && a.column + spinner <= area.width {
+                    s.draw_spinner(mut a, mut g)
+                    if a.column < area.width - 1 { a.column += 1 }
+                }
+            } else {
+                a.column = std.num.max(after, area.width - width - width_of(std.bytes.of_str(s.o.info_prefix), 1) - 1)
+                s.draw_info_prefix(mut a, mut g)
+            }
+            let room = area.width - a.column - 1
+            s.draw_info_text(mut a, mut g, if plain { trim_message(text, room) } else { text }, room)
+            s.draw_line_below(mut g, area)
+        },
+    }
+}
+
+priv fn State.draw_line_below(s: State, mut g: Grid, area: Area) {
+    if !s.windows.separator { return }
+    let a = area
+    a.move_to(s.input_line_row(1), 0)
+    s.draw_separator(mut a, mut g, area.width - 1)
+}
+
+priv fn State.draw_info_prefix(s: State, mut a: Area, mut g: Grid) {
+    a.print(mut g, std.bytes.of_str(s.o.info_prefix), s.palette.pen(if s.reading { .Spinner } else { .Prompt }, .InputBg), 1)
+}
+
+/// The info and the separator in what is left of the row; a spinner between them if `spinner` is its width.
+priv fn State.draw_info_and_line(s: State, mut a: Area, mut g: Grid, text: Styled, width: i64, plain: bool, spinner: i64) {
+    let room = a.width - a.column - 1
+    let used = width
+    if plain {
+        let cut = trim_message(text, room)
+        used = cut.text.len().to_i64()
+        s.draw_info_text(mut a, mut g, cut, room)
+    } else {
+        s.draw_info_text(mut a, mut g, text, room)
+    }
+    if s.reading && spinner > 0 && used + spinner < room {
+        a.column += 1
+        s.draw_spinner(mut a, mut g)
+        used += spinner + 1
+    }
+    a.column += 1
+    if room - used - 1 > 0 { s.draw_separator(mut a, mut g, room - used - 1) }
+}

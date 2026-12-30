@@ -1,0 +1,355 @@
+/// Commands that run beside the interface: previews, `reload`, `transform` and `execute-silent`.
+///
+/// Every command leads its own process group and has one thread that reads its output, waits for it
+/// and deletes its temporary files. The UI thread owns the `Runner`; it alone starts and kills.
+namespace bff.child
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// Standard output and error arrive as `Event.Output`. Starting one cancels the one before.
+    Preview
+    /// `Runner.start_reload`: the caller reads the output.
+    Reload
+    /// `execute-silent`: no output.
+    Silent
+    /// `transform`: all output arrives with `Event.Done`.
+    Capture
+    /// `transform-query` and the like: only the first line does.
+    Line
+}
+
+/// Something that happened to a command that has not been cancelled.
+pub enum Event {
+    /// More output of a preview, in order.
+    Output { job: u64, bytes: Vec<u8> }
+    /// The command and its output have ended. Nothing more follows for `job`. `error` tells why it
+    /// could not even start; `exit` is then `Unknown`.
+    Done { job: u64, kind: Kind, exit: std.sys.Exit, output: Vec<u8>, error: Option<str> }
+}
+
+/// What a command's thread sends.
+priv enum Message {
+    Data { bytes: std.bytes.Bytes }
+    Ended { exit: std.sys.Exit }
+}
+
+/// Bytes per message, and messages waiting before the thread stops reading. A command that writes
+/// without end is held back by its full pipe.
+priv const CHUNK: u64 = 65536
+priv const WAITING: u64 = 16
+/// `Capture` keeps this much.
+priv const MAX_CAPTURED: u64 = 67_108_864
+
+priv linear struct Job {
+    priv id: u64
+    priv kind: Kind
+    priv pid: i32
+    /// Whether the pid still belongs to the command, so that it may be signalled.
+    priv alive: std.sync.Shared<std.sync.Mutex<bool>>
+    priv inbox: std.sync.Channel<Message>
+    /// Closing it makes the thread stop reading, even if a process that left the group still writes.
+    priv stop: i32
+    priv thread: std.sys.Thread<()>
+    priv cancelled: bool
+    priv files: Vec<str>
+    priv output: Vec<u8>
+}
+
+pub linear struct Runner {
+    priv shell: Shell
+    priv waker: Option<terminal.Waker>
+    priv jobs: Vec<Job>
+    /// Commands that did not start, for the next `poll` or `wait`.
+    priv refused: Vec<Event>
+    priv last_id: u64
+}
+
+/// `waker` interrupts the UI's wait whenever `poll` has something to return.
+pub fn Runner.open(move shell: Shell, waker: Option<terminal.Waker>) -> Runner {
+    Runner { shell, waker, jobs: Vec.new_linear<Job>(), refused: [], last_id: 0 }
+}
+
+/// Everything a command's thread needs.
+priv linear struct Task {
+    priv pid: i32
+    /// The read end of the output, or -1.
+    priv output: i32
+    priv stop: i32
+    priv kind: Kind
+    priv alive: std.sync.Shared<std.sync.Mutex<bool>>
+    priv sink: std.sync.Sink<Message>
+    priv waker: Option<terminal.Waker>
+    priv files: Vec<str>
+}
+
+priv fn wake(waker: Option<terminal.Waker>) needs { terminal.TermWakeSys } {
+    if waker is .Some(w) { let _ = w.wake() }
+}
+
+/// Whether output can be read; false once `stop` is closed.
+priv fn wait_readable(output: i32, stop: i32) -> bool needs { Posix } {
+    let watches = [
+        Watch { fd: output, events: std.os.POLLIN, ready: 0 },
+        Watch { fd: stop, events: std.os.POLLIN, ready: 0 },
+    ]
+    loop {
+        if (try Posix.poll(mut watches, 2, -1)) is .Err(std.os.Errno { code }) {
+            if code == std.os.EINTR { continue }
+            return false
+        }
+        return watches[1].ready == 0
+    }
+}
+
+/// Passes output on until it ends. After the first line, `Line` only empties the pipe.
+priv fn forward(task: Task) needs { Posix, std.os.Libc, terminal.TermWakeSys } {
+    let fd = std.os.from_raw(task.output)
+    let wanted = true
+    while wait_readable(task.output, task.stop) {
+        let bytes = std.bytes.Bytes.with_capacity(CHUNK)
+        match try bytes.read_from_fd_upto(fd, CHUNK) {
+            .Ok(0) => break,
+            .Ok(_) => (),
+            .Err(std.os.Errno { code }) => if code == std.os.EINTR { continue } else { break },
+        }
+        if !wanted { continue }
+        if task.kind == .Line { wanted = std.bytes.find_byte_opt(bytes, '\n') is .None }
+        if task.sink.send(Message.Data { bytes }) is .Err(_) { break }
+        wake(task.waker)
+    }
+    std.os.close_quiet(move fd)
+}
+
+priv fn serve(move task: Task) needs { Posix, std.os.Libc, std.sys.ProcSys, terminal.TermWakeSys } {
+    if task.output >= 0 { forward(task) }
+    let exit = wait_exit(task.pid)
+    task.alive.with_mutex({ mut alive =>
+        reap(task.pid)
+        alive = false
+    })
+    remove_files(task.files)
+    close_fd(task.stop)
+    let _ = task.sink.send(Message.Ended { exit })
+    wake(task.waker)
+    let Task { alive, sink, .. } = move task
+    std.sync.Shared.release_mutex(move alive)
+    std.sync.Sink.release(move sink)
+}
+
+/// Starts job `last_id`. On failure the caller still owns `output` and the files.
+priv fn Runner.launch(mut r: Runner, kind: Kind, command: Command, env: Env, streams: Streams, output: i32) needs { Posix, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys } fails { Failed } {
+    let stop = open_pipe()?
+    let pid = try { spawn(r.shell, command.text, env, streams, true)? } catch {
+        Failed { message } => {
+            close_fd(stop.read)
+            close_fd(stop.write)
+            fail Failed { message }
+        },
+    }
+    let alive = std.sync.Shared.new_mutex(true)
+    let inbox = std.sync.Channel.new<Message>(WAITING)
+    let task = Task {
+        pid, output, stop: stop.read, kind, alive: alive.share(), sink: inbox.sink(), waker: r.waker, files: command.files.clone(),
+    }
+    match move std.sys.Thread.spawn(move task, std.sys.Thread.Options {}, { move t => serve(move t) }) {
+        .Ok(thread) => r.jobs.push_linear(Job {
+            id: r.last_id, kind, pid, alive, inbox, stop: stop.write, thread, cancelled: false, files: command.files.clone(), output: [],
+        }),
+        .Err(refused) => {
+            // Without a thread of its own the command can't be followed, so it ends here.
+            let _ = Posix.kill(-pid, std.sys.SIGKILL)
+            reap(pid)
+            close_fd(stop.read)
+            close_fd(stop.write)
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let Task { alive: theirs, sink, .. } = move arg
+            std.sync.Shared.release_mutex(move theirs)
+            std.sync.Shared.release_mutex(move alive)
+            std.sync.Sink.release(move sink)
+            inbox.close_drain({ move _m => () })
+            fail Failed { message: "can't start a thread: $error" }
+        },
+    }
+}
+
+/// Starts a command whose output is read through a pipe, and returns the read end.
+priv fn Runner.launch_piped(mut r: Runner, kind: Kind, command: Command, env: Env) -> i32 needs { Posix, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys } fails { Failed } {
+    let pipe = open_pipe()?
+    defer close_fd(pipe.write)
+    let errors: Stream = if kind == .Preview { .Pipe { fd: pipe.write } } else { .Null }
+    let streams = Streams { input: .Null, output: .Pipe { fd: pipe.write }, errors }
+    try { r.launch(kind, command, env, streams, if kind == .Reload { -1 } else { pipe.read })? } catch {
+        Failed { message } => {
+            close_fd(pipe.read)
+            fail Failed { message }
+        },
+    }
+    pipe.read
+}
+
+priv fn Runner.refuse(mut r: Runner, kind: Kind, command: Command, message: str) needs { std.os.Libc, terminal.TermWakeSys } {
+    remove_files(command.files)
+    r.refused.push(.Done { job: r.last_id, kind, exit: .Unknown, output: [], error: .Some(message.clone()) })
+    wake(r.waker)
+}
+
+/// Starts a command and returns its number, which grows with every start. If it can't start, its
+/// `Event.Done` says so. For `Reload` use `start_reload`.
+pub fn Runner.start(mut r: Runner, kind: Kind, move command: Command, env: Env) -> u64 needs { Posix, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys } {
+    assert kind != .Reload
+    r.last_id += 1
+    if kind == .Preview { r.cancel_kind(.Preview) }
+    try {
+        if kind == .Silent {
+            r.launch(kind, command, env, Streams { input: .Null, output: .Null, errors: .Null }, -1)?
+        } else {
+            let _ = r.launch_piped(kind, command, env)?
+        }
+    } catch { Failed { message } => r.refuse(kind, command, message) }
+    r.last_id
+}
+
+/// Starts a command that produces items and returns its number and the descriptor to read them from,
+/// which the caller closes; `None` if it did not start. Cancels the reload before it. `Event.Done`
+/// tells how the command ended.
+pub fn Runner.start_reload(mut r: Runner, move command: Command, env: Env) -> (u64, Option<i32>) needs { Posix, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys } {
+    r.last_id += 1
+    r.cancel_kind(.Reload)
+    let output: Option<i32> = try { .Some(r.launch_piped(.Reload, command, env)?) } catch {
+        Failed { message } => {
+            r.refuse(.Reload, command, message)
+            .None
+        },
+    }
+    (r.last_id, output)
+}
+
+/// Kills the whole process group at once, and stops listening to it.
+priv fn Job.cancel(mut job: Job) needs { Posix, std.os.Libc } {
+    if job.cancelled { return }
+    job.cancelled = true
+    let pid = job.pid
+    job.alive.with_mutex({ mut alive => if alive { let _ = Posix.kill(-pid, std.sys.SIGKILL) } })
+    close_fd(job.stop)
+    job.stop = -1
+}
+
+/// Cancels a command: no further event of it will arrive. Unknown numbers are ignored.
+pub fn Runner.cancel(mut r: Runner, id: u64) needs { Posix, std.os.Libc } {
+    for i in 0..r.jobs.len_linear() { if r.jobs[i].id == id { r.jobs[i].cancel() } }
+}
+
+pub fn Runner.cancel_kind(mut r: Runner, kind: Kind) needs { Posix, std.os.Libc } {
+    for i in 0..r.jobs.len_linear() { if r.jobs[i].kind == kind { r.jobs[i].cancel() } }
+}
+
+pub fn Runner.is_running(r: Runner, id: u64) -> bool {
+    r.jobs.view_linear().any({ job => job.id == id && !job.cancelled })
+}
+
+/// Takes in one message; true once the command has ended.
+priv fn Job.take(mut job: Job, move message: Message, mut events: Vec<Event>) -> bool {
+    match move message {
+        .Data { bytes } => {
+            if job.cancelled { return false }
+            if job.kind == .Preview {
+                events.push(.Output { job: job.id, bytes: std.bytes.Bytes.into_vec(move bytes) })
+            } else if job.output.len() < MAX_CAPTURED {
+                job.output.push_bytes(bytes)
+            }
+            false
+        },
+        .Ended { exit } => {
+            if !job.cancelled {
+                let output = std.mem.take(mut job.output)
+                if job.kind == .Line { output = first_line(output) }
+                events.push(.Done { job: job.id, kind: job.kind, exit, output, error: .None })
+            }
+            true
+        },
+    }
+}
+
+priv fn first_line(text: [u8]) -> Vec<u8> {
+    let end = std.bytes.find_byte(text, 0, text.len(), '\n')
+    while end > 0 && text[end - 1] == '\r' { end -= 1 }
+    text[..end].to_vec()
+}
+
+/// Frees what is left of a command that has ended.
+priv fn Job.finish(move job: Job) needs { std.os.Libc } {
+    let Job { alive, inbox, stop, thread, .. } = move job
+    std.sys.Thread.join(move thread)
+    if stop >= 0 { close_fd(stop) }
+    std.sync.Shared.release_mutex(move alive)
+    inbox.close_drain({ move _m => () })
+}
+
+/// What has happened since the last call. Never blocks.
+pub fn Runner.poll(mut r: Runner) -> Vec<Event> needs { std.os.Libc, terminal.TermWakeSys } {
+    let events = std.mem.take(mut r.refused)
+    let i: u64 = 0
+    while i < r.jobs.len_linear() {
+        let ended = false
+        let taken: u64 = 0
+        while !ended && taken < WAITING {
+            let .Ok(message) = move r.jobs[i].inbox.try_recv() else { break }
+            ended = r.jobs[i].take(move message, mut events)
+            taken += 1
+        }
+        if ended {
+            if move r.jobs.try_remove(i) is .Some(job) { Job.finish(move job) }
+            continue
+        }
+        // There may be more, but the UI should get a turn.
+        if taken == WAITING { wake(r.waker) }
+        i += 1
+    }
+    events
+}
+
+/// Waits for one command and returns its last event, or `None` if it takes longer. Only for kinds
+/// other than `Preview`, whose output would be lost.
+pub fn Runner.wait(mut r: Runner, id: u64, timeout_ns: u64) -> Option<Event> needs { std.os.Libc } {
+    for i in 0..r.refused.len() {
+        if r.refused[i] is .Done { job, .. } && job == id { return (try r.refused.remove(i)).ok() }
+    }
+    let deadline = std.perf.now_ns() + timeout_ns
+    for i in 0..r.jobs.len_linear() {
+        if r.jobs[i].id != id { continue }
+        let events: Vec<Event> = []
+        loop {
+            let now = std.perf.now_ns()
+            if now >= deadline { return .None }
+            let .Ok(message) = move r.jobs[i].inbox.recv_timeout(deadline - now) else { return .None }
+            if r.jobs[i].take(move message, mut events) { break }
+        }
+        if move r.jobs.try_remove(i) is .Some(job) { Job.finish(move job) }
+        return (try events.pop()).ok()
+    }
+    .None
+}
+
+/// Kills everything and deletes all temporary files. Call it on every way out, before exiting or
+/// `become`; it takes a few milliseconds and never more than `SHUTDOWN_NS`.
+pub fn Runner.shutdown(mut r: Runner) needs { Posix, std.os.Libc } {
+    for i in 0..r.jobs.len_linear() { r.jobs[i].cancel() }
+    let deadline = std.perf.now_ns() + SHUTDOWN_NS
+    let events: Vec<Event> = []
+    while r.jobs.len_linear() > 0 {
+        let now = std.perf.now_ns()
+        let left = if now < deadline { deadline - now } else { 0 }
+        let .Ok(message) = move r.jobs[0].inbox.recv_timeout(left) else { break }
+        if !r.jobs[0].take(move message, mut events) { continue }
+        if move r.jobs.try_remove(0) is .Some(job) { Job.finish(move job) }
+    }
+    for i in 0..r.jobs.len_linear() { remove_files(r.jobs[i].files) }
+}
+
+priv const SHUTDOWN_NS: u64 = 500_000_000
+
+pub fn Runner.close(move r: Runner) needs { Posix, std.os.Libc } {
+    r.shutdown()
+    let Runner { jobs, .. } = move r
+    jobs.drain_with({ move job => Job.finish(move job) })
+}

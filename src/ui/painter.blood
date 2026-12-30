@@ -1,0 +1,198 @@
+/// Turns the difference between two screens into terminal output.
+namespace bff.ui
+
+// A column no cell has.
+priv const UNKNOWN: u64 = std.u64.MAX
+
+/// Knows what the terminal shows and where its cursor is. Every move is relative to the top left
+/// cell of our own area, so the same code serves the whole screen and `--height`.
+pub struct Painter {
+    priv shown: Grid
+    /// The one before, to draw the next on.
+    priv spare: Grid
+    /// False when the terminal's contents are unknown, so everything must be drawn.
+    priv known: bool
+    priv row: u64
+    priv column: u64
+    priv pen: Option<Pen>
+    priv cursor_shown: bool
+}
+
+/// The cursor must be at the top left of the area.
+pub fn Painter.new() -> Painter {
+    Painter { shown: Grid.new(0, 0), spare: Grid.new(0, 0), known: false, row: 0, column: 0, pen: .None, cursor_shown: true }
+}
+
+/// The terminal was cleared or changed by someone else; its cursor is at the top left of the area.
+pub fn Painter.forget(mut p: Painter) {
+    p.known = false
+    p.row = 0
+    p.column = 0
+    p.pen = .None
+    p.cursor_shown = true
+}
+
+priv fn push_csi(mut out: std.bytes.Bytes, count: u64, final: u8) {
+    out.push_str("\x1b[")
+    out.push_u64(count)
+    out.push_byte(final)
+}
+
+pub fn Painter.move_to(mut p: Painter, mut out: std.bytes.Bytes, row: u64, column: u64) {
+    if row > p.row { push_csi(mut out, row - p.row, 'B') }
+    if row < p.row { push_csi(mut out, p.row - row, 'A') }
+    if column == 0 && p.column != 0 { out.push_byte('\r') }
+    else if column != p.column { push_csi(mut out, column + 1, 'G') }
+    p.row = row
+    p.column = column
+}
+
+/// `base` is 30 for the text, 40 for the background and 50 for underlines.
+priv fn push_color(mut out: std.bytes.Bytes, color: bff.cli.Color, base: u64) {
+    match color {
+        .Unset | .Default => {},
+        .Index(index) => {
+            let code = index.to_u64()
+            out.push_byte(';')
+            if base < 50 && code < 16 {
+                out.push_u64(if code < 8 { base + code } else { base + 52 + code })
+                return
+            }
+            out.push_u64(base + 8)
+            out.push_str(";5;")
+            out.push_u64(code)
+        },
+        .Rgb { red, green, blue } => {
+            out.push_byte(';')
+            out.push_u64(base + 8)
+            out.push_str(";2;${red.to_u64()};${green.to_u64()};${blue.to_u64()}")
+        },
+    }
+}
+
+priv fn push_attributes(mut out: std.bytes.Bytes, attributes: u16) {
+    if attributes & (bff.cli.ATTR_BOLD | bff.cli.ATTR_AUTO_BOLD) != 0 { out.push_str(";1") }
+    if attributes & bff.cli.ATTR_DIM != 0 { out.push_str(";2") }
+    if attributes & bff.cli.ATTR_ITALIC != 0 { out.push_str(";3") }
+    if attributes & bff.cli.ATTR_UNDERLINE != 0 {
+        out.push_str(
+            if attributes & bff.cli.ATTR_UNDERLINE_DASHED != 0 { ";4:5" }
+            else {
+                match attributes & bff.cli.ATTR_UNDERLINE_DOTTED {
+                    bff.cli.ATTR_UNDERLINE_DOUBLE => ";4:2",
+                    bff.cli.ATTR_UNDERLINE_CURLY => ";4:3",
+                    bff.cli.ATTR_UNDERLINE_DOTTED => ";4:4",
+                    _ => ";4",
+                }
+            }
+        )
+    }
+    if attributes & bff.cli.ATTR_BLINK != 0 { out.push_str(";5") }
+    if attributes & bff.cli.ATTR_REVERSE != 0 { out.push_str(";7") }
+    if attributes & bff.cli.ATTR_STRIKETHROUGH != 0 { out.push_str(";9") }
+}
+
+priv fn Painter.use_pen(mut p: Painter, mut out: std.bytes.Bytes, pen: Pen) {
+    if p.pen is .Some(current) && current == pen { return }
+    out.push_str("\x1b[0")
+    push_attributes(mut out, pen.attributes)
+    push_color(mut out, pen.fg, 30)
+    push_color(mut out, pen.bg, 40)
+    push_color(mut out, pen.line, 50)
+    out.push_byte('m')
+    p.pen = .Some(pen)
+}
+
+/// Unchanged cells between two changed ones are cheaper to repeat than to jump over up to here.
+priv const REPEAT: u64 = 6
+
+/// The number of cells from `column` on that already look right.
+priv fn Painter.unchanged(p: Painter, next: Grid, row: u64, column: u64) -> u64 {
+    if !p.known { return 0 }
+    let from = row * next.columns
+    loop (at: u64 = column) {
+        if at == next.columns || !next.same(next.cells[from + at], p.shown, p.shown.cells[from + at]) { break at - column }
+        continue(at + 1)
+    }
+}
+
+/// Draws the changed cells of one row.
+priv fn Painter.draw_row(mut p: Painter, mut out: std.bytes.Bytes, next: Grid, row: u64) {
+    let from = row * next.columns
+    let blank = next.blank_from(row)
+    loop (column: u64 = p.unchanged(next, row, 0)) {
+        if column == next.columns { break }
+        if column >= blank {
+            p.move_to(mut out, row, column)
+            p.use_pen(mut out, PLAIN)
+            out.push_str("\x1b[K")
+            break
+        }
+        // The right half of a wide character is drawn with its left half.
+        let cell = next.cells[from + column]
+        let start = if cell.width() == 0 && column > 0 { column - 1 } else { column }
+        p.move_to(mut out, row, start)
+        let cell = next.cells[from + start]
+        p.use_pen(mut out, next.pen_of(cell))
+        next.push_glyph(mut out, cell)
+        // The cursor stays on the last column, where moving relative to it would go wrong.
+        let end = start + std.num.max(cell.width(), 1)
+        p.column = if end >= next.columns { UNKNOWN } else { end }
+        let same = p.unchanged(next, row, end)
+        continue(if same > REPEAT || end + same == next.columns { end + same } else { end })
+    }
+}
+
+/// A blank screen to draw the next frame on, for `draw`.
+pub fn Painter.canvas(mut p: Painter, columns: u64, rows: u64) -> Grid {
+    let g = std.mem.replace(mut p.spare, Grid.new(0, 0))
+    if !g.follow(mut p.shown, columns, rows) { p.known = false }
+    g
+}
+
+/// A copy of what the terminal shows, to change a few rows of it for `draw_rows`. None if that isn't known.
+pub fn Painter.sketch(mut p: Painter) -> Option<Grid> {
+    if !p.known { return .None }
+    let g = p.canvas(p.shown.columns, p.shown.rows)
+    if !p.known { return .None }
+    g.repeat(p.shown)
+    .Some(g)
+}
+
+/// Appends what makes the terminal show `next`, as one frame that appears at once.
+pub fn Painter.draw(mut p: Painter, mut out: std.bytes.Bytes, move next: Grid) {
+    let rows = next.rows
+    p.draw_rows(mut out, move next, 0, rows)
+}
+
+/// `draw` for a grid that differs only in rows `from..to`.
+pub fn Painter.draw_rows(mut p: Painter, mut out: std.bytes.Bytes, move next: Grid, from: u64, to: u64) {
+    if p.shown.columns != next.columns || p.shown.rows != next.rows { p.known = false }
+    let start = out.len()
+    out.push_str("\x1b[?2026h\x1b[?7l")
+    if p.cursor_shown { out.push_str("\x1b[?25l") }
+    let empty = out.len()
+    for row in from..to { p.draw_row(mut out, next, row) }
+    let drawn = out.len() > empty
+    let cursor_was = p.shown.cursor
+    if !drawn && p.known && cursor_was == next.cursor {
+        out.truncate(start)
+        p.keep(move next)
+        return
+    }
+    p.use_pen(mut out, PLAIN)
+    if next.cursor is .Some(place) {
+        p.move_to(mut out, place.0, place.1)
+        out.push_str("\x1b[?25h")
+    }
+    p.cursor_shown = next.cursor is .Some(_)
+    out.push_str("\x1b[?7h\x1b[?2026l")
+    p.keep(move next)
+    p.known = true
+}
+
+priv fn Painter.keep(mut p: Painter, move next: Grid) {
+    let g = move next
+    std.mem.swap(mut p.shown, mut g)
+    p.spare = move g
+}

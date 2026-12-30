@@ -1,0 +1,149 @@
+/// A query with everything that decides which records match it, and in what order.
+namespace bff.engine
+
+/// The options of the finder that the engine needs.
+pub struct Config {
+    pub query: bff.query.Options = .{}
+    pub scheme: bff.match.SchemeName = .Default
+    pub criteria: Vec<bff.match.Criterion> = [.Score, .Length]
+    pub greedy: bool = false
+    pub delimiter: bff.fields.Delimiter = .Blank
+    pub nth: Vec<bff.fields.Range> = []
+    pub with_nth: Option<bff.fields.Template> = .None
+    pub sort: bool = true
+    pub tac: bool = false
+    /// Keep only this many of the last records; 0 keeps all.
+    pub tail: u64 = 0
+    pub read0: bool = false
+    pub ansi: bool = false
+    pub header_lines: u64 = 0
+    /// Input beyond this many chunks of 64 KiB is held packed.
+    pub raw_chunks: u64 = bff.store.RAW_CHUNKS
+    /// Search threads; 0 means one per processor.
+    pub threads: u64 = 0
+}
+
+pub fn Config.separator(c: Config) -> u8 { if c.read0 { '\0' } else { '\n' } }
+
+/// At most a few threads per processor: more would only take memory, or fail to start.
+pub fn thread_count(wanted: u64) -> u64 needs { std.os.Libc } { if wanted == 0 { std.os.cpu_count() } else { std.num.min(wanted, 4 * std.os.cpu_count()) } }
+
+/// Immutable, so that all workers can share it.
+pub struct Search {
+    pub query: bff.query.Query
+    pub scheme: bff.match.Scheme
+    pub ranking: bff.match.Ranking
+    pub delimiter: bff.fields.Delimiter
+    pub nth: Vec<bff.fields.Range>
+    pub with_nth: Option<bff.fields.Template>
+    /// Whether better matches come first. Otherwise the input order decides.
+    pub ranked: bool
+    pub tac: bool
+    pub ansi: bool
+    /// The same number means the same text for each record, and for `options_rev` also that the same query
+    /// finds the same records.
+    pub text_rev: u64
+    pub options_rev: u64
+    /// Records that never match, in rising order.
+    pub excluded: Vec<u64>
+    /// For the fast paths, if they can do this query.
+    pub plan: Option<bff.match.Plan>
+}
+
+pub fn Search.new(text: [u8], config: Config, excluded: [u64], separator: u8, text_rev: u64, options_rev: u64) -> Search {
+    let query = bff.query.parse(bff.text.encode(bff.text.decode(text)), config.query)
+    let scheme = bff.match.Scheme.of(config.scheme)
+    let ranking = bff.match.Ranking.new(config.criteria.clone(), config.greedy)
+    let ranked = config.sort && query.ranked
+    Search {
+        plan: bff.match.Plan.new(query, scheme, ranking, ranked, config.nth, config.delimiter, separator)
+        ranked
+        query
+        scheme
+        ranking
+        delimiter: config.delimiter.clone()
+        nth: config.nth.clone()
+        with_nth: config.with_nth.clone()
+        tac: config.tac
+        ansi: config.ansi
+        text_rev, options_rev
+        excluded: excluded.to_vec()
+    }
+}
+
+/// Whether records are shown and matched in another form than they were read.
+pub fn Search.renders(s: Search) -> bool { s.ansi || s.with_nth is .Some(_) }
+
+/// The text that is shown, matched and measured.
+pub fn Search.displayed(s: Search, record: [u8], index: u64) -> Vec<u32> {
+    let .Some(template) = s.with_nth else { return bff.text.decode(if s.ansi { bff.ansi.strip(record) } else { record.to_vec() }) }
+    let text = template.render(record, s.delimiter, index)
+    if s.ansi { text = bff.text.decode(bff.ansi.strip(std.bytes.of_str(bff.text.encode(text)))) }
+    text.truncate(text.len() - bff.text.trailing_spaces(text))
+    text
+}
+
+/// Whether each record that matches also matches `base`, where both see the same input.
+/// Not every case is noticed.
+pub fn Search.narrows(s: Search, base: Search) -> bool {
+    if s.options_rev != base.options_rev || base.query.groups.len() > s.query.groups.len() { return false }
+    for i in 0..base.query.groups.len() { if !narrows_group(s.query.groups[i], base.query.groups[i]) { return false } }
+    true
+}
+
+priv fn narrows_group(group: [bff.query.Term], base: [bff.query.Term]) -> bool {
+    if group.len() != base.len() { return false }
+    for i in 0..group.len() {
+        let new: view bff.query.Term = group[i]
+        let old: view bff.query.Term = base[i]
+        if new.kind != old.kind || new.inverse != old.inverse { return false }
+        if new.needle.fold_case != old.needle.fold_case || new.needle.strip_accents != old.needle.strip_accents { return false }
+        if new.needle.text == old.needle.text { continue }
+        let grows = !new.inverse && (new.kind == .Fuzzy || new.kind == .Exact || new.kind == .Prefix)
+        if !grows || !extends(new.needle.text, old.needle.text) { return false }
+        // The other spelling can grow out of either: a letter that has two may be the one that was added.
+        if new.decomposed is .Some(other) {
+            let old_other = if old.decomposed is .Some(o) { o.text.clone() } else { old.needle.text.clone() }
+            if !extends(other.text, old_other) { return false }
+        }
+    }
+    true
+}
+
+/// Whether what a longer needle matches is sure to match the shorter one too. Not with characters like U+01C5,
+/// which fzf folds in short lines only.
+priv fn extends(long: [u32], short: [u32]) -> bool { is_prefix(short, long) && long.all({ c => folds_simply(c) }) }
+
+/// Latin, Greek, Cyrillic, and so on up to Georgian; then Chinese, Japanese and Korean.
+priv fn folds_simply(c: u32) -> bool { c < 0x180 || c >= 0x300 && c < 0x1e00 || c >= 0x2e80 && c < 0xd800 }
+
+priv fn is_prefix(start: [u32], text: [u32]) -> bool { start.len() <= text.len() && text[..start.len()] == start }
+
+/// The fields to search, or the whole text.
+pub fn Search.parts(s: Search, move text: Vec<u32>) -> Vec<bff.match.Part> {
+    if s.nth.is_empty() { return [bff.match.Part { line: bff.match.Line.new(move text, s.scheme), start: 0 }] }
+    let fields = bff.fields.select(bff.fields.split(bff.text.encode(text), s.delimiter), s.nth)
+    // Without its last delimiter, so that `foo$` can match there.
+    if !(s.delimiter is .Blank) {
+        let last = fields.len() - 1
+        fields[last].text = bff.fields.strip_delimiter(fields[last].text.clone(), s.delimiter)
+    }
+    [bff.match.Part { line: bff.match.Line.new(field.text.clone(), s.scheme), start: field.start } for field in fields]
+}
+
+/// The sort key of a displayed text by the reference scorer, or `None` if it doesn't match.
+pub fn Search.key_of_text(s: Search, text: [u32]) -> Option<u64> {
+    let key: u64 = bff.match.rank(s.query, text, s.parts(text.to_vec()), s.nth.is_empty(), s.ranking)?
+    .Some(if s.ranked { key } else { 0 })
+}
+
+/// The characters of the displayed text that match, as spans.
+pub fn Search.positions(s: Search, record: [u8], index: u64) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    if s.query.groups.is_empty() { return spans }
+    for at in bff.match.matched_characters(s.query, s.parts(s.displayed(record, index)), s.ranking.search) {
+        let joins = !spans.is_empty() && spans[spans.len() - 1].end == at
+        if joins { spans[spans.len() - 1].end = at + 1 } else { spans.push(Span { start: at, end: at + 1 }) }
+    }
+    spans
+}

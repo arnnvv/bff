@@ -1,0 +1,100 @@
+/// How many columns text takes, and where to cut it.
+namespace bff.ui
+
+/// Bytes `from..to` of a text.
+@derive(Copy, Eq, Show)
+pub struct Range { pub from: u64, pub to: u64 }
+
+/// The width of a range, and where it first got wider than `limit`, if it did.
+@derive(Copy, Eq, Show)
+pub struct Fit { pub width: u64, pub cut: Option<u64> }
+
+pub fn fit(text: [u8], range: Range, column: u64, tabstop: u64, limit: u64) -> Fit {
+    loop (at: u64 = range.from, width: u64 = 0) {
+        if at >= range.to { break .{ width, cut: .None } }
+        let next = bff.ansi.cell_at(text, at, column + width, tabstop)
+        if width + next.width > limit { break .{ width: width + next.width, cut: .Some(at) } }
+        continue(next.end, width + next.width)
+    }
+}
+
+/// Where to start so that the end of the range fits into `limit` columns.
+pub fn cut_left(text: [u8], range: Range, tabstop: u64, limit: u64) -> u64 {
+    loop (at: u64 = range.to, width: u64 = 0) {
+        if at <= range.from { break range.from }
+        let start = std.text.prev_grapheme_bytes(text, at)
+        let wider = width + if text[start] == '\t' { tabstop } else { bff.ansi.cell_at(text, start, 0, tabstop).width }
+        if wider > limit { break at }
+        continue(start, wider)
+    }
+}
+
+/// `count` characters further, but not past `end`.
+pub fn skip(text: [u8], from: u64, end: u64, count: u64) -> u64 {
+    loop (at: u64 = from, left: u64 = count) {
+        if at >= end || left == 0 { break at }
+        continue(std.text.next_grapheme_bytes(text, at), left - 1)
+    }
+}
+
+/// How an item is broken into rows.
+@derive(Copy)
+pub struct Breaking {
+    /// Rows end at newlines.
+    pub multi_line: bool
+    /// Columns to wrap at; 0 is no wrapping.
+    pub columns: u64
+    pub sign_width: u64
+    pub by_word: bool
+    pub tabstop: u64
+}
+
+/// The rows of a text, each with the newline that ends it, and whether there were more than `limit`.
+pub struct Rows { pub rows: Vec<Range>, pub more: bool }
+
+pub fn break_rows(text: [u8], how: Breaking, limit: u64) -> Rows {
+    let out = Rows { rows: [], more: false }
+    loop (from: u64 = 0) {
+        let newline = if how.multi_line { std.bytes.find_byte(text, from, text.len(), '\n') } else { text.len() }
+        let end = std.num.min(newline + 1, text.len())
+        out.wrap(text, .{ from, to: end }, newline, how, limit)
+        if out.more || newline >= text.len() { break }
+        if out.rows.len() >= limit {
+            out.more = true
+            break
+        }
+        continue(end)
+    }
+    out
+}
+
+/// Adds the rows of one line, whose text ends at `newline`.
+priv fn Rows.wrap(mut r: Rows, text: [u8], line: Range, newline: u64, how: Breaking, limit: u64) {
+    loop (from: u64 = line.from) {
+        if r.rows.len() >= limit {
+            r.more = true
+            break
+        }
+        let columns = if from == line.from { how.columns } else { std.num.max(how.columns, how.sign_width) - how.sign_width }
+        let cut = if how.columns == 0 { Option<u64>.None }
+            else { fit(text, .{ from, to: std.num.min(newline, line.to) }, 0, how.tabstop, columns).cut }
+        let .Some(at) = cut else {
+            r.rows.push(.{ from, to: line.to })
+            break
+        }
+        // A character wider than the row still takes one.
+        let hard = if at == from { std.text.next_grapheme_bytes(text, from) } else { at }
+        let next = if how.by_word { word_end(text, from, hard) ?? hard } else { hard }
+        r.rows.push(.{ from, to: next })
+        continue(next)
+    }
+}
+
+/// Just after the last blank of `text[from..limit]`.
+priv fn word_end(text: [u8], from: u64, limit: u64) -> Option<u64> {
+    loop (at: u64 = limit) {
+        if at == from { break .None }
+        if text[at - 1] == ' ' || text[at - 1] == '\t' { break .Some(at) }
+        continue(at - 1)
+    }
+}

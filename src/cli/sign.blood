@@ -1,0 +1,83 @@
+/// Checks of the characters that mark things in the list.
+namespace bff.cli
+
+priv fn graphemes(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.text.next_grapheme(text, at)
+        out.push(text[at..end].clone())
+        at = end
+    }
+    out
+}
+
+/// Columns on the screen.
+priv fn sign_width(text: str) -> u64 {
+    let width: u64 = 0
+    for g in graphemes(text) { width += std.text.grapheme_width(g) }
+    width
+}
+
+/// `--marker-multi-line`: three signs of one width in one text.
+priv fn parse_marker_multi(text: str) -> Vec<str> fails { Usage } {
+    let signs: Vec<str> = ["", "", ""]
+    if text.is_empty() { return signs }
+    let total = sign_width(text)
+    if total != 3 && total != 6 { fail Usage { message: "invalid total marker width: $total (expected: 0, 3 or 6)" } }
+    let at: u64 = 0
+    let filled: u64 = 0
+    for g in graphemes(text) {
+        if at == 3 { break }
+        signs[at].push(g)
+        filled += std.text.grapheme_width(g)
+        if filled >= total / 3 {
+            at += 1
+            filled = 0
+        }
+    }
+    signs
+}
+
+priv fn check_width(sign: Option<str>, name: str) fails { Usage } {
+    if sign is .Some(text) && sign_width(text) > 2 { fail Usage { message: "$name display width should be up to 2" } }
+}
+
+priv fn check_signs(o: Options) fails { Usage } {
+    if o.spinner is .Some(frames) {
+        for frame in graphemes(frames) {
+            if std.text.grapheme_width(frame) == 0 { fail Usage { message: "invalid spinner character: ${std.text.fmt_quoted(frame)}" } }
+        }
+    }
+    check_width(o.pointer, "pointer")?
+    check_width(o.marker, "marker")?
+    for gutter in [o.gutter.clone(), o.gutter_raw.clone()] {
+        if gutter is .Some(text) && sign_width(text) != 1 { fail bad("gutter display width should be 1") }
+    }
+    if o.scrollbar is .Some(bars) {
+        let scalars = bff.text.decode(bars)
+        if scalars.len() > 3 { fail bad("--scrollbar accepts up to three characters") }
+        for c in scalars {
+            if sign_width(std.text.from_scalar(c)) != 1 { fail bad("scrollbar display width should be 1") }
+        }
+    }
+}
+
+/// Fills in the signs that were not given and makes the two kinds of marker equally wide.
+priv fn complete_signs(mut o: Options) {
+    if o.pointer is .None { o.pointer = .Some(if o.unicode { "▌" } else { ">" }) }
+    if o.gap_line is .None { o.gap_line = .Some(if o.unicode { "┈" } else { "-" }) }
+    let no_multi = !o.marker_multi.is_empty() && o.marker_multi[0].is_empty()
+    let marker = o.marker.clone() ?? (if no_multi { "" } else if o.unicode { "┃" } else { ">" })
+    if o.marker_multi.is_empty() {
+        o.marker_multi = if marker.is_empty() { ["", "", ""] } else if o.unicode { ["╻", "┃", "╹"] } else { [".", "|", "'"] }
+    }
+    let width = std.num.max(sign_width(marker), sign_width(o.marker_multi[0]))
+    for sign in mut o.marker_multi { pad(mut sign, width) }
+    pad(mut marker, width)
+    o.marker = .Some(marker)
+}
+
+priv fn pad(mut sign: str, width: u64) {
+    while sign_width(sign) < width { sign.push(" ") }
+}

@@ -1,0 +1,184 @@
+/// Everything the screen shows and the keys change. Owned by the event loop alone.
+namespace bff.ui
+
+/// How `--track` holds on to an item.
+@derive(Copy, Eq, Show)
+pub enum Tracking { Off, On, Current { id: Option<bff.engine.ItemId> } }
+
+@derive(Copy, Eq, Show)
+pub enum Jumping { Off, Move, Accept }
+
+/// A place that was clicked, from 1; 0 for never.
+@derive(Copy, Eq, Show)
+pub struct Clicked { pub line: u64 = 0, pub column: u64 = 0 }
+
+/// An item as the list shows it.
+pub struct Row {
+    pub id: bff.engine.ItemId
+    pub position: u64
+    pub text: Styled
+    /// The rows to draw, the topmost first.
+    pub parts: Vec<Range>
+    /// Some rows did not fit.
+    pub more: bool
+    /// It is the first ones that were left out.
+    pub cut_top: bool
+    /// The first row drawn continues one that was left out.
+    pub continued: bool
+    /// The first line of the list it takes, counted from the prompt's side.
+    pub line: u64
+    pub selected: bool
+    pub matches: bool
+}
+
+pub struct State {
+    pub o: bff.cli.Options
+    /// The options as given, for actions that go back to them.
+    pub first_window: bff.cli.PreviewWindow
+    pub palette: Palette
+    pub columns: u64
+    pub rows: u64
+    pub windows: Windows
+
+    pub editor: Editor
+    /// Characters of the query that are scrolled out on the left.
+    pub scrolled: u64
+    /// Searched instead of the query, set by `search`.
+    pub search: Option<Vec<u8>>
+    pub prompt: Styled
+    pub prompt_width: i64
+    pub nth: Vec<bff.fields.Range>
+    pub nth_text: str
+    pub with_nth_text: str
+
+    pub view: bff.engine.View
+    pub cursor: u64
+    pub offset: u64
+    pub shown: Vec<Row>
+    pub cache: Map<u64, Styled>
+    /// First line and length of the scrollbar's thumb.
+    pub bar: (i64, i64)
+    /// When each item was selected.
+    pub selected: Map<u64, u64>
+    pub selections: u64
+    pub tracking: Tracking
+    pub track_blocked: bool
+    pub jumping: Jumping
+
+    pub header_shown: bool
+    pub header: Vec<Styled>
+    pub header_lines: Vec<Styled>
+    pub footer: Vec<Styled>
+    pub header_click: Clicked
+    pub footer_click: Clicked
+
+    pub reading: bool
+    pub failed: Option<str>
+    /// Why a command could not even start. The next key clears it.
+    pub problem: Option<str>
+    /// Actions wait for the search.
+    pub waiting: bool
+    pub spinner_frame: u64
+    /// Output of `--info-command`.
+    pub info: Option<Styled>
+
+    pub preview: Preview
+    pub preview_forced: bool
+}
+
+pub fn State.new(move o: bff.cli.Options, move palette: Palette, columns: u64, rows: u64) -> State {
+    let window = o.preview.window.clone()
+    let windows = arrange(o, Facts {}, palette, columns, rows)
+    let s = State {
+        first_window: window, palette, columns, rows, windows
+        editor: Editor {}, scrolled: 0, search: .None, prompt: Styled.plain([]), prompt_width: 0
+        nth: o.nth.clone(), nth_text: "", with_nth_text: o.with_nth_text.clone()
+        view: bff.engine.View { input_rev: 0, query_rev: 0, total: 0, matched: 0, reading: true, searching: false, current: false }
+        cursor: 0, offset: 0, shown: [], cache: Map.new(), bar: (0, 0), selected: Map.new(), selections: 0
+        tracking: if o.track { .On } else { .Off }, track_blocked: false, jumping: .Off
+        header_shown: true, header: styled_lines(o.header), header_lines: [], footer: styled_lines(o.footer)
+        header_click: .{}, footer_click: .{}, reading: true, failed: .None, problem: .None, waiting: false, spinner_frame: 0, info: .None
+        preview: Preview.new(), preview_forced: false, o
+    }
+    s.editor.set(s.o.initial_query)
+    s.set_prompt(s.o.prompt.clone())
+    s.nth_text = ranges_text(s.nth)
+    s
+}
+
+pub fn ranges_text(ranges: [bff.fields.Range]) -> str {
+    std.text.join([range_text(range) for range in ranges], ",")
+}
+
+priv fn range_text(range: bff.fields.Range) -> str {
+    if range.first == range.last { return "${range.first}" }
+    let first = if range.first == 1 { "" } else { "${range.first}" }
+    let last = if range.last == -1 { "" } else { "${range.last}" }
+    "$first..$last"
+}
+
+pub fn State.set_prompt(mut s: State, move prompt: str) {
+    s.prompt = Styled.of(prompt.split("\n")[0])
+    s.prompt_width = bff.ansi.width(s.prompt.text, 0, s.o.tabstop).to_i64()
+    s.o.prompt = prompt
+}
+
+/// Where everything goes, after the size or anything the layout depends on has changed.
+pub fn State.arrange(mut s: State) {
+    let facts = Facts {
+        header_shown: s.header_shown
+        list_row: s.view.total > 0 || s.reading
+        previewer: s.has_previewer()
+        preview: !s.o.preview.command.is_empty()
+        forced: s.preview_forced
+    }
+    s.windows = arrange(s.o, facts, s.palette, s.columns, s.rows)
+    s.cache.clear()
+}
+
+/// A preview may be shown at some time.
+priv fn State.has_previewer(s: State) -> bool {
+    !s.o.preview.command.is_empty()
+        || s.o.binds.any { bind => bind.actions.any { action => action is .Preview { .. } | .ChangePreview { .. } } }
+}
+
+/// The preview window's options that are in use.
+pub fn State.window(s: State) -> bff.cli.PreviewWindow {
+    if s.windows.alternative && s.o.preview.window.alternative is .Some(other) { return other.view().window.clone() }
+    s.o.preview.window.clone()
+}
+
+/// Rows of the header that are part of the list area.
+pub fn State.header_rows_in_list(s: State) -> i64 {
+    if s.windows.header is .Some(_) || s.windows.header_lines is .Some(_) { return 0 }
+    header_rows(s.o, Facts { header_shown: s.header_shown })
+}
+
+/// Rows of the prompt and the info that are part of the list area.
+pub fn State.input_rows_in_list(s: State) -> i64 {
+    if s.o.no_input || s.windows.input is .Some(_) { return 0 }
+    if is_one_line(s.o.info, s.windows.separator) { 1 } else { 2 }
+}
+
+/// Rows for items.
+pub fn State.list_rows(s: State) -> u64 {
+    std.num.max(s.windows.list.height - s.header_rows_in_list() - s.input_rows_in_list(), 0).to_u64()
+}
+
+pub fn State.pointer_width(s: State) -> i64 { bff.ansi.width(std.bytes.of_str(s.o.pointer ?? ""), 0, 1).to_i64() }
+pub fn State.marker_width(s: State) -> i64 { bff.ansi.width(std.bytes.of_str(s.o.marker ?? ""), 0, 1).to_i64() }
+
+pub fn State.has_scrollbar(s: State) -> bool { has_scrollbar(s.o) }
+
+/// The column that is kept free for the scrollbar.
+pub fn State.bar_width(s: State) -> i64 {
+    let beside = s.windows.preview is .Some(_) && s.window().edge is .Right
+    one(s.has_scrollbar() || has_right(s.o.list_border) || has_right(s.o.border) || beside)
+}
+
+/// Items in the list: the matches, or everything in raw mode.
+pub fn State.count(s: State) -> u64 { if s.o.raw { s.view.total } else { s.view.matched } }
+
+pub fn State.is_whole_line(s: State) -> bool {
+    s.nth.is_empty() || s.nth.any { range => range.first == 1 && range.last == -1 }
+}

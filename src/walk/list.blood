@@ -1,0 +1,167 @@
+/// The threads of a walk. What a thread finds it lists itself, depth first, unless others wait for
+/// something to do.
+namespace bff.walk
+
+pub linear struct Task { priv walk: std.sync.Shared<Walk>, priv roots: Vec<str> }
+
+pub struct Worker {
+    priv out: Vec<u8> = []
+    priv dirents: std.bytes.Bytes
+    /// Directories to list next.
+    priv found: Vec<Directory> = []
+}
+
+pub fn Task.run(move t: Task) needs { std.os.Libc } {
+    let Task { walk, roots } = move t
+    std.sync.Shared.with<Walk, ()>(walk, { w: Walk =>
+        let worker = Worker { dirents: std.bytes.Bytes.with_capacity(DIRENT_BYTES) }
+        if !roots.is_empty() {
+            for i in 0..roots.len() { worker.add_root(w, roots[i], i) }
+            w.finish_one(mut worker, 0)
+        }
+        while w.next(mut worker) is .Some(directory) {
+            let before = worker.found.len()
+            worker.list(w, directory)
+            w.finish_one(mut worker, before)
+        }
+        worker.flush(w)
+    })
+    release_walk(move walk)
+}
+
+/// Takes the next directory, waiting for another thread to find one if need be. `None` at the end.
+pub fn Walk.next(w: Walk, mut worker: Worker) -> Option<Directory> needs { std.os.Libc } {
+    if std.sync.Shared.with<std.sync.Atomic<bool>, bool>(w.stop, { s => s.load(.Relaxed) }) { w.queue.close() }
+    if w.queue.is_closed() { return .None }
+    if (try worker.found.pop()).ok() is .Some(directory) { return .Some(directory) }
+    if w.queue.try_recv() is .Ok(directory) { return .Some(directory) }
+    worker.flush(w)
+    (try w.queue.recv()).ok()
+}
+
+/// One directory is done, and it had those that `worker` found from `before` on.
+pub fn Walk.finish_one(w: Walk, mut worker: Worker, before: u64) {
+    let _ = w.pending.fetch_add(worker.found.len() - before, .Relaxed)
+    if w.pending.fetch_sub(1, .AcqRel) == 1 {
+        w.queue.close()
+        return
+    }
+    while worker.found.len() > 1 && w.queue.len() < w.threads {
+        if (try worker.found.pop()).ok() is .Some(directory) { let _ = w.queue.send(directory) }
+    }
+}
+
+/// Without the `./` in front, as fzf shows it.
+priv fn shown(path: [u8]) -> [u8] from { path } {
+    let at: u64 = 0
+    while path.len > at + 1 && path[at] == '.' && path[at + 1] == '/' {
+        at += 2
+        while path.len > at && path[at] == '/' { at += 1 }
+    }
+    path[at..]
+}
+
+priv fn Worker.add_root(mut worker: Worker, w: Walk, root: str, index: u64) needs { std.os.Libc } {
+    let path = std.bytes.of_str(root)
+    while path.len() > 1 && path[path.len() - 1] == '/' { path.truncate(path.len() - 1) }
+    let name_at = if std.bytes.rfind_byte(path, '/') is .Some(slash) { slash + 1 } else { 0 }
+    worker.add_directory(w, path, name_at, index, true)
+}
+
+/// Shows a directory and lists it later if `enter`, unless it is left out. `name_at` is where its
+/// name starts.
+priv fn Worker.add_directory(mut worker: Worker, w: Walk, move path: Vec<u8>, name_at: u64, root: u64, enter: bool) needs { std.os.Libc } {
+    let visible = shown(path)
+    let name = path.view_of()[name_at..]
+    if !std.bytes.eq(visible, ".") && !std.bytes.eq(visible, "") {
+        if !w.kinds.hidden && name[0] == '.' && !std.bytes.eq(name, "..") { return }
+        if w.skip.has(visible, name) { return }
+        if w.kinds.dirs { worker.write(w, visible, if std.bytes.eq(visible, "/") { "" } else { "/" }) }
+    }
+    if enter { worker.found.push(Directory { path, root }) }
+}
+
+priv fn Worker.write(mut worker: Worker, w: Walk, path: [u8], end: [u8]) needs { std.os.Libc } {
+    worker.out.push_bytes(path)
+    worker.out.push_bytes(end)
+    worker.out.push(w.separator)
+    if worker.out.len() >= BATCH { worker.flush(w) }
+}
+
+/// Writes what is gathered. If nobody reads it any more the walk ends.
+priv fn Worker.flush(mut worker: Worker, w: Walk) needs { std.os.Libc } {
+    if worker.out.is_empty() { return }
+    let written = w.output.with { mut fd => (try std.os.write_all(fd, worker.out)).is_ok() }
+    if !written { w.queue.close() }
+    worker.out.clear()
+}
+
+/// A directory that can't be read counts as empty.
+priv fn Worker.list(mut worker: Worker, w: Walk, directory: Directory) needs { std.os.Libc } {
+    let dir = std.os.DirFd.open_dir_bytes(directory.path) catch { std.os.Errno { .. } => return }
+    defer std.os.DirFd.close_quiet(move dir)
+    let path = directory.path.clone()
+    if path[path.len() - 1] != '/' { path.push('/') }
+    let name_at = path.len()
+    let cursor = std.os.DirCursor.new()
+    while cursor.read_chunk(dir, mut worker.dirents, DIRENT_BYTES) ?? false {
+        while (cursor.next_in_chunk(worker.dirents) ?? .None) is .Some(entry) {
+            path.truncate(name_at)
+            path.push_bytes(worker.dirents.view_of()[entry.name_off..entry.name_off + entry.name_len])
+            worker.add_entry(w, dir, path, name_at, entry.dtype, directory.root)
+        }
+    }
+}
+
+priv fn Worker.add_entry(mut worker: Worker, w: Walk, dir: std.os.DirFd, path: Vec<u8>, name_at: u64, dtype: u8, root: u64) needs { std.os.Libc } {
+    let name = path.view_of()[name_at..]
+    let kind = if dtype == DT_UNKNOWN { kind_of(dir, name) } else { dtype }
+    if kind == DT_LINK && directory_at(dir, name) is .Some(target) {
+        if !w.kinds.follow || w.above_roots[root].contains(target) { return }
+        worker.add_directory(w, path.clone(), name_at, root, !is_loop(path, target))
+    } else if kind == DT_DIR {
+        worker.add_directory(w, path.clone(), name_at, root, true)
+    } else if w.kinds.files { worker.write(w, shown(path), "") }
+}
+
+/// What `d_type` would be, for file systems that leave it out.
+priv fn kind_of(dir: std.os.DirFd, name: [u8]) -> u8 needs { std.os.Libc } {
+    let stat = try { std.sys.stat_meta(dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?) } catch { std.os.Errno { .. } => return DT_UNKNOWN }
+    match stat.kind { .Dir => DT_DIR, .Symlink => DT_LINK, _ => DT_UNKNOWN }
+}
+
+/// The directory that `name` is or leads to.
+priv fn directory_at(dir: std.os.DirFd, name: [u8]) -> Option<Identity> needs { std.os.Libc } {
+    let stat = try { dir.fstatat_bytes(name, 0)? } catch { std.os.Errno { .. } => return .None }
+    if std.sys.stat_meta(stat).kind == .Dir { .Some(Identity { device: std.sys.stat_dev(stat), inode: std.sys.stat_ino(stat) }) } else { .None }
+}
+
+priv fn directory(path: [u8]) -> Option<Identity> needs { std.os.Libc } {
+    let here = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let found = directory_at(here, path)
+    let _ = std.os.DirFd.into_raw(move here)
+    found
+}
+
+/// Whether `target` is one of the directories that `path` goes through.
+priv fn is_loop(path: [u8], target: Identity) -> bool needs { std.os.Libc } {
+    if (try std.text.from_utf8_slice(path)) is .Ok(text) && text.contains("/../") {
+        return is_loop(std.path.normalize(text), target)
+    }
+    for at in 0..path.len {
+        if path[at] == '/' && directory(path[..std.num.max(at, 1)]) == .Some(target) { return true }
+    }
+    path[0] != '/' && directory(".") == .Some(target)
+}
+
+/// The directory `root` leads to and all those above it.
+priv fn directories_above(root: str) -> Vec<Identity> needs { std.os.Libc } {
+    let above: Vec<Identity> = []
+    let path = std.bytes.of_str(root)
+    while directory(path) is .Some(next) {
+        if above.contains(next) { break }
+        above.push(next)
+        path.push_bytes("/..")
+    }
+    above
+}

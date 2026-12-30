@@ -1,0 +1,84 @@
+/// Draws the preview window.
+namespace bff.ui
+
+/// How the preview is laid out in its window now.
+pub fn State.preview_page(s: State) -> Page {
+    let window = s.window()
+    let area = s.windows.preview ?? Area.new(0, 0, 0, 0, PLAIN)
+    Page {
+        columns: area.width.to_u64(), rows: area.height.to_u64(), wrap: window.wrap, by_word: window.wrap_word
+        sign_width: width_of(s.preview_wrap_sign(), 1).to_u64()
+        header_lines: window.header_lines, tabstop: s.o.tabstop
+    }
+}
+
+priv fn State.preview_wrap_sign(s: State) -> Vec<u8> {
+    if s.o.preview.wrap_sign is .Some(sign) { return std.bytes.of_str(sign) }
+    std.bytes.of_str(wrap_sign(s.o))
+}
+
+fn State.draw_preview(s: State, mut g: Grid) {
+    let .Some(area) = s.windows.preview else { return }
+    if area.height == 0 || area.width == 0 { return }
+    let page = s.preview_page()
+    let lines = s.preview.content.lines
+    let scroll = page.scroll(lines)
+    let offset = scroll.clamp(s.preview.offset)
+    let row: i64 = 0
+    for i in 0..scroll.header { s.draw_preview_line(mut g, area, page, lines[i], mut row) }
+    let at = offset
+    while row < area.height && at < lines.len() {
+        s.draw_preview_line(mut g, area, page, lines[at], mut row)
+        at += 1
+    }
+    s.draw_preview_info(mut g, area, scroll.can_scroll(offset), offset + 1, lines.len())
+    if !s.has_scrollbar() { return }
+    let (start, length) = scroll.bar(offset)
+    let edge = Area { width: area.width + 1, ..area }
+    for i in start..start + length {
+        edge.move_to((scroll.header_rows + i).to_i64(), area.width)
+        edge.print(mut g, preview_scrollbar_sign(s.o), s.palette.pen(.PreviewScrollbar, .PreviewBg), 1)
+    }
+}
+
+priv fn State.draw_preview_line(s: State, mut g: Grid, area: Area, page: Page, line: bff.ansi.Parsed, mut row: i64) {
+    let spans = [Span { range: .{ from: span.start, to: span.end }, pen: pen_of(span.style) } for span in line.spans]
+    let text = Styled { text: line.text.clone(), spans, matches: [], fields: [] }
+    let ink = Ink { colored: s.palette.theme.colored, ..Ink.plain(s.palette.pen(.PreviewFg, .PreviewBg)) }
+    let parts = page.rows_of(line.text)
+    for i in 0..parts.len() {
+        if row >= area.height { return }
+        let a = area
+        a.move_to(row, 0)
+        if i > 0 { a.print(mut g, s.preview_wrap_sign(), ink.base.with(bff.cli.ATTR_DIM), 1) }
+        a.print_styled(mut g, text, parts[i], ink, a.column.to_u64(), page.tabstop)
+        if i + 1 == parts.len() && s.palette.theme.colored && ends_filled(line) {
+            a.repeat(mut g, b" ", a.width - a.column, Pen { bg: color_of(line.fills[line.fills.len() - 1].color), ..PLAIN })
+        }
+        row += 1
+    }
+}
+
+priv fn ends_filled(line: bff.ansi.Parsed) -> bool { !line.fills.is_empty() && line.fills[line.fills.len() - 1].at == line.text.len() }
+
+/// `line/lines` at the top right, and whether the command still runs.
+priv fn State.draw_preview_info(s: State, mut g: Grid, area: Area, scrolls: bool, line: u64, count: u64) {
+    let pen = s.palette.pen(.Info, .PreviewBg).with(bff.cli.ATTR_REVERSE)
+    let a = area
+    if s.preview.loading {
+        let text = trim_message(Styled.plain(std.bytes.of_str("Loading ..")), area.width)
+        a.move_to(0, area.width - text.text.len().to_i64())
+        a.print(mut g, text.text, pen, 1)
+        return
+    }
+    let spinning = s.preview.job is .Some(_) && s.preview.next is .None
+    let frame = if spinning { s.spinner().0 } else { [] }
+    let shows_line = scrolls && s.window().info
+    let text = if shows_line { std.bytes.of_str("$line/$count") } else { [] }
+    if spinning && shows_line { frame.push(' ') }
+    let room = std.num.max(area.width - width_of(frame, 1), 0)
+    if fit(text, .{ from: 0, to: text.len() }, 0, 1, room.to_u64()).cut is .Some(at) { text.truncate(at) }
+    a.move_to(0, area.width - width_of(frame, 1) - text.len().to_i64())
+    a.print(mut g, frame, s.palette.pen(.Spinner, .PreviewBg), 1)
+    a.print(mut g, text, pen, 1)
+}

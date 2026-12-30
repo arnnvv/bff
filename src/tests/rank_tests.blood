@@ -1,0 +1,45 @@
+/// The sort key: fzf's src/result_test.go in spirit, one criterion at a time.
+namespace bff.match
+
+priv fn value(text: str, query: str, criterion: Criterion) -> Option<u64> {
+    let scalars = bff.text.decode(text)
+    let parts = [Part { line: Line.new(scalars.clone(), Scheme.of(.Default)), start: 0 }]
+    let key = rank(bff.query.parse(query, .{}), scalars, parts, true, Ranking.new([.Score, criterion], false))
+    if key is .Some(k) { .Some(k & 0xFFFF) } else { .None }
+}
+
+test "criteria" {
+    assert value("  foo bar ", "bar", .Length) == .Some(7)
+    assert value("a foobar b", "oob", .Chunk) == .Some(6)
+    assert value("src/lib/main.go", "main", .Pathname) == .Some(1)
+    // The match starts before the last separator.
+    assert value("main/x", "main", .Pathname) == .Some(65535)
+    // The end of the match, without the indent.
+    assert value("  foo bar", "bar", .Begin) == .Some(7)
+    assert value("foo", "foo", .End) == .Some(65535 - 65535 * 3 / 4)
+    assert value("foo", "x", .Length) is .None
+}
+
+test "terms that match nothing in particular have no position" {
+    assert value("foo", "!x", .Begin) == .Some(65535)
+    assert value("foo", "!x", .Length) == .Some(3)
+}
+
+test "the first tiebreak with a direction decides" {
+    assert Ranking.new([.Score, .Length, .End, .Begin], false).search.backward
+    assert !Ranking.new([.Score, .Begin, .End], false).search.backward
+    assert Ranking.new([.Score, .Chunk], false).search.trace
+}
+
+/// fzf keeps the start of a match in 16 bits, except on its path for a single fuzzy word.
+test "positions beyond 16 bits" {
+    let text = "x".repeat(66000)
+    text.push(" ab cd")
+    assert value(text, "ab", .Chunk) == .Some(2)
+    assert value(text, "'ab", .Chunk) == .Some(65535)
+}
+
+test "the first matching term of a group wins" {
+    assert value("ab  abcd", "'abcd | 'ab", .Chunk) == .Some(4)
+    assert value("ab  abcd", "'ab | 'abcd", .Chunk) == .Some(2)
+}

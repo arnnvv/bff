@@ -1,0 +1,204 @@
+/// Starting the finder and answering what was chosen.
+namespace bff.ui
+
+/// Where the first list comes from.
+pub enum Source {
+    /// Read this descriptor, and close it at the end if it is `owned`.
+    Input { fd: i32, owned: bool }
+    /// Read paths that end in NUL bytes, whatever the options say, and close the descriptor.
+    Paths(i32)
+    /// Run this command.
+    Command(str)
+}
+
+/// How it ended: what to print and the exit status.
+pub struct Answer { pub output: std.bytes.Bytes, pub status: u8, pub message: str }
+
+priv const ACCEPTED: u8 = 0
+priv const NO_MATCH: u8 = 1
+priv const FAILED: u8 = 2
+priv const INTERRUPTED: u8 = 130
+
+/// The first binding or option that bff can't do.
+pub fn unsupported_option(o: bff.cli.Options) -> Option<str> {
+    for bind in o.binds {
+        // These are bound by default, and never arrive without a second preview.
+        if bind.trigger is .Key(.Preview2ScrollUp) | .Key(.Preview2ScrollDown) { continue }
+        if refused(bind.actions) is .Some(name) { return .Some(name) }
+    }
+    if o.preview2.command.is_empty() { .None } else { .Some("--preview2") }
+}
+
+priv fn config_of(o: bff.cli.Options) -> bff.engine.Config {
+    bff.engine.Config {
+        query: o.query, scheme: o.scheme ?? .Default, criteria: o.criteria.clone(), greedy: o.greedy
+        delimiter: o.delimiter.clone(), nth: o.nth.clone(), with_nth: o.with_nth.clone(), sort: o.sort, tac: o.tac, tail: o.tail
+        read0: o.read0, ansi: o.ansi, header_lines: o.header_lines, threads: o.threads
+    }
+}
+
+/// Moves `reload` from the `start` event to where the first list comes from.
+priv fn take_start_command(mut o: bff.cli.Options) -> Option<str> {
+    let command: Option<str> = .None
+    for i in 0..o.binds.len() {
+        if o.binds[i].trigger != .Event(.Start) { continue }
+        for action in o.binds[i].actions { if action is .Reload { command: text, .. } { command = .Some(text.clone()) } }
+        o.binds[i].actions.retain({ action => !(action is .Reload { .. }) })
+    }
+    command
+}
+
+/// Runs the finder on the terminal until something is chosen.
+pub fn run(move o: bff.cli.Options, move source: Source, channel: terminal.WakeChannel, signals: std.sys.SignalWatcher) -> Answer needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix, terminal.TermWakeCtlSys, std.sys.Signals } {
+    if take_start_command(mut o) is .Some(command) {
+        release_source(source)
+        source = .Command(command)
+    }
+    let .Some((fd, path)) = open_terminal(o.tty_default) else {
+        release_source(source)
+        return failure("inappropriate ioctl for device")
+    }
+    let answer = try { run_on(o, source, channel, signals, fd.borrow().raw_fd(), path)? } catch {
+        std.sys.IoError { path: what, .. } => failure("can't read $what")
+    }
+    std.os.close_quiet(move fd)
+    answer
+}
+
+/// Lets go of an input that nobody will read, so that its writer ends.
+priv fn release_source(source: Source) needs { std.os.Libc } {
+    if source is .Input { fd, owned: true } | .Paths(fd) { std.os.close_quiet(std.os.from_raw(fd)) }
+}
+
+priv fn failure(message: str) -> Answer { Answer { output: std.bytes.Bytes.new(), status: FAILED, message: message.clone() } }
+
+priv fn run_on(
+    move o: bff.cli.Options, source: Source, channel: terminal.WakeChannel, signals: std.sys.SignalWatcher, fd: i32, path: str
+) -> Answer needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix, terminal.TermWakeCtlSys, std.sys.Signals } fails { std.sys.IoError } {
+    resolve_borders(mut o, o.height is .None)
+    let term = std.sys.Env.var("TERM") ?? ""
+    let palette = Palette.new(o.resolved_theme(term))
+    let session = bff.engine.Session.open(config_of(o), .Some(channel.waker()))?
+    let runner = bff.child.Runner.open(shell_of(o), .Some(channel.waker()))
+    let tty = Tty.new(fd, path, TtyOptions { full: o.height is .None, mouse: o.mouse, keep: !o.clear_on_exit })
+    let state = State.new(o, palette, tty.columns, tty.terminal_rows)
+    let a = App.new(state, move session, move runner, tty)
+    a.submit()
+    a.send()
+    if (try a.read_source(source)) is .Err(_) { a.outcome = .Some(.Failed) }
+    if a.outcome is .None { a.wait_to_show(channel, signals) }
+    if a.outcome is .None {
+        if a.show() { a.loop_until_done(channel, signals) } else { a.outcome = .Some(.Failed) }
+        a.hide()
+    }
+    a.drop_reload()
+    a.save_history()
+    let answer = a.answer()
+    let App { session, runner, .. } = move a
+    runner.close()
+    session.close()
+    answer
+}
+
+fn App.new(move s: State, move session: bff.engine.Session, move runner: bff.child.Runner, move tty: Tty) -> App {
+    App {
+        bound: [bff.cli.Bind { trigger: bind.trigger, actions: bind.actions.clone() } for bind in s.o.binds]
+        s, session, runner, tty, painter: Painter.new(), outcome: .None, printed: [], pressed: ""
+        triggering: [], turns: Map.new(), blocked_at: 0, pending: [], searched: [], wanted_rev: 0, unsent: false, events: [], loaded: false
+        announced: .None, focus: .None, focus_key: .None, following_focus: false, track_key: .None, track_sync: false, returning: .None
+        lost_selections: [], reload_job: .None, reload_text: "", new_reload: .None, captures: []
+        info_job: .None, info_key: "", preview_key: .None, preview_scroll: "", last_action: "", last_key: .None
+        active_at: std.perf.now_ns(), mouse: Mouse.new(), changes: Changes {}, input_place: (0, 0)
+    }
+}
+
+/// What ends a record of the input and of commands. The walker always writes NULs.
+fn App.separator(a: App) -> u8 { if a.s.o.read0 { '\0' } else { '\n' } }
+
+fn App.read_source(mut a: App, source: Source) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } fails { std.sys.IoError } {
+    match source {
+        .Input { fd, owned } => a.session.feed_fd(fd, owned, a.separator(), false)?,
+        .Paths(fd) => a.session.feed_fd(fd, true, '\0', false)?,
+        .Command(text) => {
+            let .Some(command) = a.expand(text, true) else { return }
+            let env = a.environment(false, .None)
+            a.reload_text = std.text.from_utf8_lossy(command.text)
+            a.read_command(command, env, false)
+        },
+    }
+}
+
+/// `--select-1`, `--exit-0` and `--sync` need the first result before anything is shown, and
+/// `--height=~N` the number of items.
+fn App.wait_to_show(mut a: App, channel: terminal.WakeChannel, signals: std.sys.SignalWatcher) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix, terminal.TermWakeCtlSys, std.sys.Signals } {
+    let adaptive = if a.s.o.height is .Some(height) { height.adaptive } else { false }
+    let decides = a.s.o.select_1 || a.s.o.exit_0
+    if !decides && !a.s.o.sync && !adaptive { return }
+    let signal_fd = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
+    loop {
+        for event in a.runner.poll() { if event is .Done { job, kind, exit, output, error } { a.take_end(job, kind, exit, output, error) } }
+        a.refresh(.Now)
+        let matched = a.s.view.matched
+        if a.is_finished() {
+            if a.s.o.exit_0 && matched == 0 { a.outcome = .Some(.Accept) }
+            if a.s.o.select_1 && matched == 1 { a.outcome = .Some(.Accept) }
+            return
+        }
+        let undecided = decides && !((!a.s.o.select_1 || matched > 1) && matched > 0)
+        if !undecided && !a.s.o.sync && (!adaptive || a.s.view.total >= a.tty.terminal_rows) && a.is_answered() { return }
+        let bits = channel.wait(-1, signal_fd, -1)
+        if bits & terminal.WAIT_EXTRA != 0 && (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) {
+            a.outcome = .Some(.Quit)
+            return
+        }
+    }
+}
+
+fn App.save_history(mut a: App) needs { std.sys.Fs } {
+    if a.outcome is .Some(.Quit) | .Some(.Failed) { return }
+    let query = std.text.from_utf8_lossy(a.s.editor.bytes())
+    let .Some(history) = std.mem.replace(mut a.s.o.history, .None) else { return }
+    // A history that can't be written must not cost the selection.
+    let _ = try history.append(query)
+}
+
+/// A line of the output for an item.
+fn App.output_text(a: App, id: bff.engine.ItemId) -> Vec<u8> {
+    let text = a.plain_text(id)
+    let .Some(template) = a.s.o.accept_nth else { return text }
+    let picked = template.render(text, a.s.o.delimiter, id.index)
+    std.bytes.of_str(bff.text.encode(bff.fields.strip_delimiter(picked, a.s.o.delimiter)))
+}
+
+/// What to print, and the exit status. Replaces bff with the command of `become`.
+fn App.answer(mut a: App) -> Answer needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, terminal.TermWakeSys, bff.child.Posix } {
+    let out = std.bytes.Bytes.new()
+    let end: u8 = if a.s.o.print0 { '\0' } else { '\n' }
+    let status = match std.mem.replace(mut a.outcome, .None) ?? .Failed {
+        .Accept => {
+            if a.s.o.print_query { push_line(mut out, a.s.editor.bytes(), end) }
+            if !a.s.o.expect.is_empty() { push_line(mut out, std.bytes.of_str(a.pressed), end) }
+            for line in a.printed { push_line(mut out, std.bytes.of_str(line), end) }
+            let ids = a.chosen()
+            for id in ids { push_line(mut out, a.output_text(id), end) }
+            if ids.is_empty() { NO_MATCH } else { ACCEPTED }
+        },
+        .PrintQuery => {
+            push_line(mut out, a.s.editor.bytes(), end)
+            ACCEPTED
+        },
+        .Quit => INTERRUPTED,
+        .Failed => return failure("the terminal is gone"),
+        .Become { command, env } => {
+            a.runner.shutdown()
+            let (status, message) = bff.child.become(shell_of(a.s.o), command, env, a.tty.path)
+            return Answer { output: out, status, message }
+        },
+    }
+    Answer { output: out, status, message: "" }
+}
+
+priv fn push_line(mut out: std.bytes.Bytes, line: [u8], end: u8) {
+    out.push_bytes(line)
+    out.push_byte(end)
+}

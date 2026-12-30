@@ -1,0 +1,26 @@
+namespace bff.match
+
+/// All that a fold of either matcher can make of a character.
+priv fn folds_of(c: u32) -> Vec<u32> {
+    let lower = bff.text.lower(c)
+    let plain = bff.text.strip_accent(c)
+    [c, lower, plain, bff.text.strip_accent(lower), bff.text.lower(plain)]
+}
+
+test "no first look misses a character" {
+    for c in 0x80u32..0x110000 {
+        if c >= 0xd800 && c < 0xe000 { continue }
+        for folded in folds_of(c) {
+            if folded == c { continue }
+            let bytes = std.bytes.of_str(bff.text.encode([c]))
+            if folded < 128 {
+                let text: Vec<u8> = Vec.filled(65, 0u8)
+                text[0] = bytes[0]
+                text[1] = bytes[1]
+                assert folds_to_ascii(std.simd.u8x64.load(text, 0), std.simd.u8x64.load(text, 1)) & 1 == 1
+            } else {
+                assert bff.text.uppers_of(folded).contains(c)
+            }
+        }
+    }
+}

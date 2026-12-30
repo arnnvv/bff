@@ -1,0 +1,88 @@
+/// Matching one chunk.
+namespace bff.engine
+
+/// The order of a record among equally good ones.
+pub fn Search.order(s: Search, index: u64) -> u64 { bff.match.order_of(index, s.tac) }
+
+/// The record that `Search.order` gave this place.
+pub fn Search.index(s: Search, order: u64) -> u64 { bff.match.order_of(order, s.tac) }
+
+/// What one thread needs to scan.
+pub struct Desk {
+    pub scratch: bff.match.Scratch
+    pub packer: bff.store.Packer
+    /// For text that is stored packed.
+    pub buffer: Vec<u8>
+    /// Matching lines on their way into a block.
+    pub gatherer: Gatherer
+}
+
+pub fn Desk.new() -> Desk { Desk { scratch: bff.match.Scratch.new(), packer: bff.store.Packer.new(), buffer: [], gatherer: Gatherer.new() } }
+
+/// Adds the matches among records `from..to`. Keys from `limit` on are known not to be among the best.
+/// `text` belongs to `chunk`, or shows the same records in another form.
+pub fn Search.scan(s: Search, chunk: bff.store.Chunk, text: [u8], separator: u8, from: u64, to: u64, mut scratch: bff.match.Scratch, limit: u64, mut tally: bff.match.Tally) {
+    let first = std.num.max(chunk.first, from)
+    let end = std.num.min(chunk.first + chunk.lines, to)
+    if first >= end { return }
+    let at = bff.store.skip_records(text, 1, first - chunk.first, chunk.end(), separator)
+    let lines = bff.match.Lines {
+        from: at
+        to: if end == chunk.first + chunk.lines { chunk.end() } else { bff.store.skip_records(text, at, end - first, chunk.end(), separator) }
+        first, count: end - first, is_ascii: chunk.is_ascii, reversed: s.tac, limit
+    }
+    let excludes = s.excludes_any(first, end)
+    if s.plan is .Some(plan) { if !excludes && plan.scan(mut scratch, text, lines, mut tally) { return } }
+    s.scan_by_reference(text, lines, separator, excludes, mut scratch.kept, mut tally)
+}
+
+/// Adds the matches in a block. `limit` is as for `scan`.
+pub fn Search.scan_block(s: Search, block: Block, separator: u8, mut scratch: bff.match.Scratch, limit: u64, mut tally: bff.match.Tally) {
+    let text = block.lines.raw()
+    let lines = bff.match.Lines { from: 1, to: block.lines.end(), first: 0, count: block.lines.lines, is_ascii: block.lines.is_ascii, reversed: s.tac, limit }
+    // The lines have other numbers here, but in the same order.
+    let found = bff.match.Tally.new(tally.top.limit)
+    let done = if s.plan is .Some(plan) { plan.scan(mut scratch, text, lines, mut found) } else { false }
+    if !done { s.scan_by_reference(text, lines, separator, false, mut scratch.kept, mut found) }
+    tally.matched += found.matched
+    for hit in found.top.hits { tally.top.push(bff.match.Hit { key: hit.key, order: s.order(block.numbers[s.index(hit.order)]) }) }
+}
+
+/// `excludes` says whether some of these records must be left out.
+pub fn Search.scan_by_reference(s: Search, text: [u8], lines: bff.match.Lines, separator: u8, excludes: bool, mut kept: bff.match.Kept, mut tally: bff.match.Tally) {
+    let at = lines.from
+    for index in lines.first..lines.first + lines.count {
+        let end = bff.store.record_end(text, at, lines.to, separator)
+        let record = text[at..end]
+        let from = at
+        at = end + 1
+        if excludes && s.excludes_any(index, index + 1) { continue }
+        if s.key_of_text(bff.text.decode(record)) is .Some(key) {
+            kept.push(index, from << 32 | end)
+            tally.matched += 1
+            tally.top.push(bff.match.Hit { key, order: s.order(index) })
+        }
+    }
+}
+
+priv fn Search.excludes_any(s: Search, from: u64, to: u64) -> bool {
+    let at = s.excluded.view_of().partition_point { x => x < from }
+    at < s.excluded.len() && s.excluded[at] < to
+}
+
+/// The records of a chunk as they are shown.
+pub fn Search.render(s: Search, chunk: bff.store.Chunk, separator: u8, mut buffer: Vec<u8>) -> bff.store.Chunk {
+    let text = chunk.text_in(mut buffer)
+    let out: Vec<u8> = [separator]
+    let at: u64 = 1
+    for index in chunk.first..chunk.first + chunk.lines {
+        let end = bff.store.record_end(text, at, chunk.end(), separator)
+        let from = out.len()
+        if s.with_nth is .None { out.push_bytes(bff.ansi.strip(text[at..end])) } else { out.push_str(bff.text.encode(s.displayed(text[at..end], index))) }
+        // A template can bring in separators. They count as white space and never match, so another one does.
+        for i in from..out.len() { if out[i] == separator { out[i] = if separator == '\n' { '\x0b' } else { '\n' } } }
+        out.push(separator)
+        at = end + 1
+    }
+    bff.store.Chunk.new(move out, chunk.first, separator)
+}

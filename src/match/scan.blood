@@ -1,0 +1,389 @@
+/// The block scans: they decide all lines of a segment at once, 64 bytes of text per word.
+///
+/// A mask has one bit per byte of the segment. The bit of a line's separator stands for the line.
+/// `h` spreads to the end of its line by an addition: with `x` the bytes that aren't separators,
+/// `((h + x) ^ x) | h` has all bits from the first one in `h` up to and including the separator.
+namespace bff.match
+
+pub const SEGMENT_WORDS: u64 = 256
+/// Bytes in a segment, at most. Lines that don't fit are matched one by one.
+pub const SEGMENT: u64 = 16384
+
+/// The masks of one segment.
+pub struct Masks {
+    pub ends: Vec<u64>
+    /// Bytes that some row can match.
+    pub union: Vec<u64>
+    /// Matching lines.
+    pub hits: Vec<u64>
+    /// Matching lines that can still be among the best.
+    pub hopeful: Vec<u64>
+    /// Lines of `hopeful` in which some character may earn the bonus of 10.
+    pub ten: Vec<u64>
+}
+
+pub fn Masks.new() -> Masks {
+    Masks {
+        ends: Vec.filled(SEGMENT_WORDS, 0u64)
+        union: Vec.filled(SEGMENT_WORDS, 0u64)
+        hits: Vec.filled(SEGMENT_WORDS, 0u64)
+        hopeful: Vec.filled(SEGMENT_WORDS, 0u64)
+        ten: Vec.filled(SEGMENT_WORDS, 0u64)
+    }
+}
+
+/// The end of the last whole line in `text[at..to]` that fits in a segment, or `at` if the first doesn't.
+pub fn segment_end(text: [u8], at: u64, to: u64, separator: u8) -> u64 {
+    if to - at <= SEGMENT { return to }
+    let end = at + SEGMENT
+    while end > at && text[end - 1] != separator { end -= 1 }
+    end
+}
+
+/// Bits below the end of the segment.
+@inline(always) @overflow(wrap)
+fn valid_bits(left: u64) -> u64 { if left >= 64 { std.u64.MAX } else { (1u64 << left) - 1 } }
+
+/// Which bytes match each distinct character. Returns all of them.
+@inline(always) @overflow(wrap)
+priv fn compare(p: Pattern, v: simd<u8, 64>, valid: u64, mut found: [u64; 32]) -> u64 {
+    let distinct = std.num.min(p.distinct, 32)
+    let letters = std.num.min(p.letters, distinct)
+    let union: u64 = 0
+    let low = v | 32u8
+    for d in 0..letters {
+        let x = (low == p.bytes[d]).bitmask() & valid
+        found[d] = x
+        union |= x
+    }
+    for d in letters..distinct {
+        let x = (v == p.bytes[d]).bitmask() & valid
+        found[d] = x
+        union |= x
+    }
+    union
+}
+
+/// What the subsequence test carries from one word to the next.
+struct Carry { add: [bool; 32], shift: [u64; 32] }
+
+/// The bytes after which all rows have matched, in order, within the line.
+@inline(always) @overflow(wrap)
+fn subsequence(p: Pattern, found: [u64; 32], x: u64, mut c: Carry) -> u64 {
+    let f: u64 = std.u64.MAX
+    for i in 0..std.num.min(p.rows, 32) {
+        if p.repeats[i] {
+            // The same character again has to come strictly later.
+            let g = f & x
+            let open = (g << 1) | c.shift[i]
+            c.shift[i] = g >> 63
+            f &= open
+        }
+        let h = found[(p.of_row[i] & 31).to_u64()] & f
+        let (sum, carry) = std.u64.carrying_add(h, x, c.add[i])
+        c.add[i] = carry
+        f = (sum ^ x) | h
+    }
+    f
+}
+
+/// Lines that contain the rows in order. Fills `ends`, `union` and `hits`.
+@overflow(wrap)
+pub fn scan_fuzzy(p: Pattern, mut m: Masks, text: [u8], at: u64, end: u64, separator: u8) -> u64 {
+    let words = (end - at + 63) >> 6
+    let ends = m.ends.slice_mut(0, SEGMENT_WORDS)
+    let union = m.union.slice_mut(0, SEGMENT_WORDS)
+    let hits = m.hits.slice_mut(0, SEGMENT_WORDS)
+    if words > SEGMENT_WORDS || at + words * 64 > text.len() { return 0 }
+    let found: [u64; 32] = [0u64; 32]
+    let carry = Carry { add: [false; 32], shift: [0u64; 32] }
+    let count: u64 = 0
+    for w in 0..words {
+        let v = std.simd.u8x64.load(text, at + w * 64)
+        let valid = valid_bits(end - at - w * 64)
+        let n = (v == separator).bitmask() & valid
+        union[w] = compare(p, v, valid, mut found)
+        ends[w] = n
+        let l = subsequence(p, found, n ^ std.u64.MAX, mut carry) & n
+        hits[w] = l
+        count += l.popcount()
+    }
+    count
+}
+
+/// Lines that contain the rows next to each other.
+@overflow(wrap)
+pub fn scan_exact(p: Pattern, mut m: Masks, text: [u8], at: u64, end: u64, separator: u8) -> u64 {
+    let words = (end - at + 63) >> 6
+    let ends = m.ends.slice_mut(0, SEGMENT_WORDS)
+    let hits = m.hits.slice_mut(0, SEGMENT_WORDS)
+    if words > SEGMENT_WORDS || at + words * 64 > text.len() { return 0 }
+    let found: [u64; 32] = [0u64; 32]
+    let shift: [u64; 32] = [0u64; 32]
+    let carry = false
+    let count: u64 = 0
+    for w in 0..words {
+        let v = std.simd.u8x64.load(text, at + w * 64)
+        let valid = valid_bits(end - at - w * 64)
+        let n = (v == separator).bitmask() & valid
+        let _ = compare(p, v, valid, mut found)
+        let c = found[(p.of_row[0] & 31).to_u64()]
+        for i in 1..std.num.min(p.rows, 32) {
+            let next = (c << 1) | shift[i]
+            shift[i] = c >> 63
+            c = next & found[(p.of_row[i] & 31).to_u64()]
+        }
+        ends[w] = n
+        let x = n ^ std.u64.MAX
+        let (sum, over) = std.u64.carrying_add(c, x, carry)
+        carry = over
+        let l = ((sum ^ x) | c) & n
+        hits[w] = l
+        count += l.popcount()
+    }
+    count
+}
+
+@inline(always)
+priv fn word_bytes(v: simd<u8, 64>) -> u64 { (std.simd.u8x64.in_range(v | 32u8, 'a', 'z') | std.simd.u8x64.in_range(v, '0', '9')).bitmask() }
+
+/// `scan_fuzzy` plus `hopeful`, once the worst score kept is above `25 * rows + 6`. A line can then only matter
+/// if it holds the rows next to each other from the start of a word, or, while `worst <= 26 * rows + 8`, a
+/// character with the bonus of 10 that comes after white space or at the start of a line.
+@overflow(wrap)
+pub fn scan_hopeful(p: Pattern, t: Tables, mut m: Masks, text: [u8], at: u64, end: u64, separator: u8, worst: i32) -> u64 {
+    let words = (end - at + 63) >> 6
+    let ends = m.ends.slice_mut(0, SEGMENT_WORDS)
+    let union = m.union.slice_mut(0, SEGMENT_WORDS)
+    let hits = m.hits.slice_mut(0, SEGMENT_WORDS)
+    let hopeful = m.hopeful.slice_mut(0, SEGMENT_WORDS)
+    let ten = m.ten.slice_mut(0, SEGMENT_WORDS)
+    if words > SEGMENT_WORDS || at + words * 64 > text.len() { return 0 }
+    let found: [u64; 32] = [0u64; 32]
+    let carry = Carry { add: [false; 32], shift: [0u64; 32] }
+    let shift: [u64; 32] = [0u64; 32]
+    let rows = std.num.min(p.rows, 32)
+    // A non-word character earns its bonus anywhere, so every start counts.
+    let any_start: u64 = if t.class[p.text[0].to_u64()] >= 24 { 0 } else { std.u64.MAX }
+    let after_word_end = worst <= 25 * rows.to_i32() + 9
+    let tens = worst <= 26 * rows.to_i32() + 8
+    let count: u64 = 0
+    let boundary_before: u64 = 1
+    let white_before: u64 = 1
+    let hopeful_carry = false
+    let ten_carry = false
+    for w in 0..words {
+        let v = std.simd.u8x64.load(text, at + w * 64)
+        let valid = valid_bits(end - at - w * 64)
+        let n = (v == separator).bitmask() & valid
+        let u = compare(p, v, valid, mut found)
+        ends[w] = n
+        union[w] = u
+        let x = n ^ std.u64.MAX
+        let l = subsequence(p, found, x, mut carry) & n
+        hits[w] = l
+        count += l.popcount()
+
+        let white = (v <= 32u8).bitmask()
+        let after_white = (white << 1) | white_before
+        white_before = white >> 63
+        let start = after_white | any_start
+        if after_word_end {
+            let boundary = word_bytes(v) ^ std.u64.MAX
+            start = (boundary << 1) | boundary_before | any_start
+            boundary_before = boundary >> 63
+        }
+        let c = found[(p.of_row[0] & 31).to_u64()] & start
+        for i in 1..rows {
+            let next = (c << 1) | shift[i]
+            shift[i] = c >> 63
+            c = next & found[(p.of_row[i] & 31).to_u64()]
+        }
+        let ten_here = if tens { u & (after_white | white) } else { c }
+        c |= ten_here
+        let (ten_sum, ten_over) = std.u64.carrying_add(ten_here, x, ten_carry)
+        ten_carry = ten_over
+        ten[w] = ((ten_sum ^ x) | ten_here) & l
+        let (sum, over) = std.u64.carrying_add(c, x, hopeful_carry)
+        hopeful_carry = over
+        hopeful[w] = ((sum ^ x) | c) & l
+    }
+    count
+}
+
+/// For one row. `hopeful` gets the matching lines with an occurrence worth more than 16: after a byte that isn't
+/// a letter or digit, or in upper case, or a digit.
+@overflow(wrap)
+pub fn scan_one(p: Pattern, t: Tables, mut m: Masks, text: [u8], at: u64, end: u64, separator: u8) -> u64 {
+    let words = (end - at + 63) >> 6
+    let ends = m.ends.slice_mut(0, SEGMENT_WORDS)
+    let union = m.union.slice_mut(0, SEGMENT_WORDS)
+    let hits = m.hits.slice_mut(0, SEGMENT_WORDS)
+    let hopeful = m.hopeful.slice_mut(0, SEGMENT_WORDS)
+    let ten = m.ten.slice_mut(0, SEGMENT_WORDS)
+    if words > SEGMENT_WORDS || at + words * 64 > text.len() { return 0 }
+    let byte = p.text[0]
+    let class = t.class[byte.to_u64()]
+    let is_letter = p.letters == 1
+    let fold: u8 = if is_letter { 32 } else { 0 }
+    let upper = if is_letter { byte - 32 } else { byte }
+    // Only lower case letters, and those without case, can be worth just 16.
+    let always: u64 = if class == 24 || class == 40 { 0 } else { std.u64.MAX }
+    let count: u64 = 0
+    let boundary_before: u64 = 1
+    let white_before: u64 = 1
+    let carries: [bool; 3] = [false; 3]
+    for w in 0..words {
+        let v = std.simd.u8x64.load(text, at + w * 64)
+        let valid = valid_bits(end - at - w * 64)
+        let n = (v == separator).bitmask() & valid
+        let x = n ^ std.u64.MAX
+        let h = ((v | fold) == byte).bitmask() & valid
+        let boundary = word_bytes(v) ^ std.u64.MAX
+        let start = (boundary << 1) | boundary_before | always
+        boundary_before = boundary >> 63
+        if is_letter { start |= (v == upper).bitmask() }
+        let (sum, over) = std.u64.carrying_add(h, x, carries[0])
+        carries[0] = over
+        let l = ((sum ^ x) | h) & n
+        let g = h & start
+        let (sum2, over2) = std.u64.carrying_add(g, x, carries[1])
+        carries[1] = over2
+        let white = (v <= 32u8).bitmask()
+        let e = g & ((white << 1) | white_before | white)
+        white_before = white >> 63
+        let (sum3, over3) = std.u64.carrying_add(e, x, carries[2])
+        carries[2] = over3
+        ends[w] = n
+        union[w] = h
+        hits[w] = l
+        hopeful[w] = ((sum2 ^ x) | g) & n
+        ten[w] = ((sum3 ^ x) | e) & n
+        count += l.popcount()
+    }
+    count
+}
+
+/// Lines of at most this many words get a bound.
+pub const BOUND_WORDS: u64 = 8
+
+/// Work space for `line_bound`. `found[d << 3 | word]` marks distinct character `d`.
+pub struct Bounds64 {
+    priv found: [u64; 256]
+    priv after_white: [u64; 8]
+    priv after_delimiter: [u64; 8]
+    priv after_other: [u64; 8]
+    priv camel: [u64; 8]
+    priv start: [u64; 32]
+    priv best: [i32; 32]
+    priv adjacent: [bool; 32]
+    /// Bytes that some row can legally match.
+    pub union: [u64; 9]
+}
+
+pub fn Bounds64.new() -> Bounds64 {
+    Bounds64 {
+        found: [0u64; 256], after_white: [0u64; 8], after_delimiter: [0u64; 8], after_other: [0u64; 8], camel: [0u64; 8]
+        start: [0u64; 32], best: [0i32; 32], adjacent: [false; 32], union: [0u64; 9]
+    }
+}
+
+/// At least the score of the line at `at..at + len`, or 0 if it doesn't match. The line has at most `BOUND_WORDS`
+/// words. Each row takes the best bonus among the columns it can legally use.
+@inline(always) @overflow(wrap)
+pub fn line_bound(p: Pattern, mut l: Bounds64, text: [u8], at: u64, len: u64) -> i32 {
+    let words = std.num.min((len + 63) >> 6, BOUND_WORDS)
+    let rows = std.num.min(p.rows, 32)
+    let distinct = std.num.min(p.distinct, 32)
+    let letters = std.num.min(p.letters, distinct)
+    if len < rows || at + words * 64 > text.len() { return 0 }
+    for w in 0..words {
+        let v = std.simd.u8x64.load(text, at + w * 64)
+        let valid = valid_bits(len - w * 64)
+        let low = v | 32u8
+        for d in 0..letters { l.found[(d << 3) | (w & 7)] = (low == p.bytes[d]).bitmask() & valid }
+        for d in letters..distinct { l.found[(d << 3) | (w & 7)] = (v == p.bytes[d]).bitmask() & valid }
+    }
+    // The first legal column of each row.
+    let w: u64 = 0
+    let keep: u64 = std.u64.MAX
+    for i in 0..rows {
+        l.start[i] = w * 64 + keep.trailing_zeros()
+        let d = (p.of_row[i] & 31).to_u64() << 3
+        let h = l.found[d | (w & 7)] & keep
+        while h == 0 {
+            w += 1
+            if w >= words { return 0 }
+            h = l.found[d | (w & 7)]
+        }
+        // Everything above the lowest hit; empty when that is bit 63.
+        keep = (h ^ (h - 1)) ^ std.u64.MAX
+        if keep == 0 && i + 1 < rows {
+            w += 1
+            keep = std.u64.MAX
+            if w >= words { return 0 }
+        }
+    }
+    for w in 0..words {
+        let from = at + w * 64
+        let before = std.simd.u8x64.load(text, from - 1)
+        let here = std.simd.u8x64.load(text, from)
+        l.after_white[w & 7] = (before <= 32u8).bitmask()
+        l.after_delimiter[w & 7] = ((before == '/') | (before == ',') | (before == '|') | std.simd.u8x64.in_range(before, ':', ';')).bitmask()
+        l.after_other[w & 7] = word_bytes(before) ^ std.u64.MAX
+        l.camel[w & 7] = ((std.simd.u8x64.in_range(before, 'a', 'z') & std.simd.u8x64.in_range(here, 'A', 'Z')) | std.simd.u8x64.in_range(here, '0', '9') | (here >= 128u8)).bitmask()
+    }
+    for w in 0u64..9 { l.union[w] = 0 }
+    let limit = len
+    let i = rows
+    while i > 0 {
+        i -= 1
+        let d = (p.of_row[i] & 31).to_u64() << 3
+        let e = (p.of_row[(i - 1) & 31] & 31).to_u64() << 3
+        let first_word = l.start[i] >> 6
+        let first = std.u64.MAX << (l.start[i] & 63)
+        let t10: u64 = 0
+        let t9: u64 = 0
+        let t8: u64 = 0
+        let t7: u64 = 0
+        let next_to: u64 = 0
+        let top: u64 = 0
+        let w = limit >> 6
+        let keep = (1u64 << (limit & 63)) - 1
+        if w > 7 {
+            w = 7
+            keep = std.u64.MAX
+        }
+        loop {
+            if w <= first_word { keep &= first }
+            let h = l.found[d | w] & keep
+            l.union[w] |= h
+            t10 |= h & l.after_white[w]
+            t9 |= h & l.after_delimiter[w]
+            t8 |= h & l.after_other[w]
+            t7 |= h & l.camel[w]
+            if i > 0 { next_to |= h & ((l.found[e | w] << 1) | (if w > 0 { l.found[e | (w - 1)] >> 63 } else { 0u64 })) }
+            if top == 0 && h != 0 { top = w * 64 + 64 - h.leading_zeros() }
+            if w <= first_word { break }
+            w = (w - 1) & 7
+            keep = std.u64.MAX
+        }
+        // One past the last legal column; the row before must end left of that column.
+        limit = top - 1
+        let bonus: i32 = if t10 != 0 { 10 } else if t9 != 0 { 9 } else if t8 != 0 { 8 } else if t7 != 0 { 7 } else { 0 }
+        l.best[i] = std.num.max(bonus, p.floor[i])
+        l.adjacent[i] = next_to != 0
+    }
+    let previous = l.best[0]
+    let bound = 16 * rows.to_i32() + 2 * previous
+    for r in 1..rows {
+        if l.adjacent[r] {
+            previous = std.num.max(l.best[r], std.num.max(previous, 4))
+            bound += previous
+        } else {
+            previous = l.best[r]
+            bound += previous - 3
+        }
+    }
+    bound
+}

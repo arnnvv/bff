@@ -1,0 +1,112 @@
+/// `--doctor`: which programs, scripts and key bindings are active. Changes nothing.
+namespace bff.shell
+
+/// How long the user's shell may take to start.
+priv const SHELL_NS: u64 = 5_000_000_000
+/// Starts the lines of a probe that are meant for bff, as start-up files may print too.
+priv const MARK: str = "bff-doctor "
+
+/// Prints for each key: the key, what is bound to it, and whose script that comes from.
+priv const PROBE_ZSH: str = r##"
+probe() {
+  local name=${${(z)$(bindkey $2)}[2]} body owner=other
+  body="${functions[${widgets[$name]#user:}]} ${functions[$3]}"
+  case $body in
+    *__fzfcmd*|*'fzf "$@"'*) owner=fzf ;;
+    *bff*) owner=bff ;;
+  esac
+  print -r -- "bff-doctor $1 $name $owner"
+}
+probe CTRL-T '^T' __fzf_select
+probe CTRL-R '^R' ''
+probe ALT-C '\ec' ''
+probe TAB '^I' __fzf_comprun
+"##
+
+priv const PROBE_BASH: str = r##"
+probe() {
+  local name=nothing body owner=other
+  [[ $2 =~ (_?_fzf_[a-z_]+|fzf-file-widget) ]] && name=${BASH_REMATCH[1]}
+  [[ $name == nothing ]] || body=$(declare -f "$name" $3)
+  case $body in
+    *__fzfcmd*|*'fzf "$@"'*) owner=fzf ;;
+    *bff*) owner=bff ;;
+  esac
+  printf 'bff-doctor %s %s %s\n' "$1" "$name" "$owner"
+}
+bound() { { bind -s; bind -X; } 2> /dev/null | grep -F "\"$1\":"; }
+probe CTRL-T "$(bound '\C-t')" __fzf_select__
+probe CTRL-R "$(bound '\C-r')" __fzf_history_fzf
+probe ALT-C "$(bound '\ec')" ''
+probe '**TAB' "$(complete -p cat 2> /dev/null)" __fzf_comprun
+"##
+
+pub fn diagnosis() -> str needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out = "bff ${bff.cli.VERSION}, with the options of fzf ${bff.cli.FZF_VERSION}\n\nPrograms\n"
+    push_row(mut out, "this program", (try own_path()).ok() ?? "unknown")
+    push_program(mut out, "bff", "the shell scripts need it")
+    push_program(mut out, "fzf", "plugins that start fzf need it, see bff --link=DIR")
+    out.push("\nSettings\n")
+    push_settings(mut out)
+    let shell = std.sys.Env.var_non_empty("SHELL") ?? "/bin/sh"
+    out.push("\nKeys in a new $shell\n")
+    push_keys(mut out, shell)
+    out
+}
+
+priv fn push_row(mut out: str, name: str, text: str) {
+    out.push("  $name${std.text.repeat(" ", 24 - name.len())}$text\n")
+}
+
+priv fn push_program(mut out: str, name: str, why: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let text = if std.sys.which(name, .BinaryOnly) is .Some(path) { "$path, version ${version_of(path)}" } else { "not found; $why" }
+    push_row(mut out, "$name in PATH", text)
+}
+
+priv fn version_of(path: str) -> str needs { std.sys.Process } {
+    let command = std.sys.command("/usr/bin/env")
+    // Broken default options would keep even --version from working.
+    for word in ["-u", "FZF_DEFAULT_OPTS", "-u", "FZF_DEFAULT_OPTS_FILE", path.clone(), "--version"] { std.sys.arg(mut command, word) }
+    std.sys.timeout(mut command, SHELL_NS)
+    let output: Option<std.sys.Output> = try std.sys.Process.run(command)
+    if output is .Some(output) { output.stdout.trim().clone() } else { "unknown" }
+}
+
+priv fn push_settings(mut out: str) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    for name in ["FZF_DEFAULT_OPTS_FILE", "FZF_DEFAULT_OPTS", "FZF_DEFAULT_COMMAND", "FZF_CTRL_T_OPTS", "FZF_CTRL_R_OPTS", "FZF_ALT_C_OPTS", "FZF_COMPLETION_TRIGGER"] {
+        if std.sys.Env.var(name) is .Some(value) { push_row(mut out, name, "$value".replace("\n", " ")) }
+    }
+    let _ = try { let _ = bff.cli.load([])? } catch { bff.cli.Usage { message } => return push_row(mut out, "default options", "refused: $message") }
+    push_row(mut out, "default options", "accepted")
+}
+
+priv fn push_keys(mut out: str, shell: str) needs { std.sys.Process } {
+    let probe = if shell.ends_with("zsh") { PROBE_ZSH } else if shell.ends_with("bash") { PROBE_BASH } else {
+        return push_row(mut out, "no script", "bff has scripts for bash and zsh only")
+    }
+    let output = ask(shell, probe)
+    let found = false
+    for line in output.split("\n") {
+        if !line.starts_with(MARK) { continue }
+        let words = line[MARK.len()..].clone().split(" ")
+        if words.len() != 3 { continue }
+        found = true
+        push_row(mut out, words[0], if words[2] == "other" { "${words[1]}, not from bff or fzf" } else { "${words[1]}, from ${words[2]}" })
+    }
+    if !found { push_row(mut out, "unknown", "the shell did not answer") }
+}
+
+/// What an interactive `shell` prints for `script`. It gets a session of its own, as it would take
+/// the terminal away from bff otherwise.
+priv fn ask(shell: str, script: str) -> str needs { std.sys.Process } {
+    let command = std.sys.command(shell)
+    for word in ["-i", "-c", script.clone()] { std.sys.arg(mut command, word) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let out = std.bytes.Bytes.new()
+    let started = try std.sys.spawn_io(command, options)
+    if move started is .Ok(child) {
+        while ((try std.sys.IoChild.read_stdout_within(mut child, mut out, SHELL_NS)).ok() ?? 0) > 0 {}
+        std.sys.IoChild.abort(move child)
+    }
+    std.text.from_utf8_lossy(out)
+}

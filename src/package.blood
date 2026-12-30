@@ -1,0 +1,14 @@
+/// `bff`: a drop-in fzf replacement.
+Package {
+    name: "bff"
+    entry: "bff.main"
+    toolchain: "0.0.26"
+    caps: [.Env, .Stdio, .Fs, .Process, .Scheduler, .Clock]
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    // The library's own bindings to system calls; there is no C code here.
+    ffi: Ffi { symbols: ["posix_spawn*", "execve", "pipe", "poll", "kill", "waitpid", "signal", "dup2", "isatty"] }
+}

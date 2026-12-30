@@ -1,0 +1,734 @@
+namespace bff.shell
+
+/// The manual page.
+priv const MANUAL: str = r##".TH BFF 1 "2026" "bff" "bff \- find lines as you type"
+.SH NAME
+bff \- find lines in a list as you type
+.SH SYNOPSIS
+.B bff
+[options]
+.SH DESCRIPTION
+.B bff
+shows a list and narrows it down while you type. It is a drop-in replacement for
+.BR fzf :
+it reads the same options, bindings and environment variables. The names of the variables start with
+FZF_ for that reason.
+.PP
+The list comes from standard input, one item per line. If that is a terminal,
+.B bff
+runs FZF_DEFAULT_COMMAND, or else lists the files below the current directory.
+.PP
+The items you accept go to standard output, the finder itself to the terminal.
+.PP
+.B "bff \-\-compat"
+lists the options that have no effect or are refused.
+.SH OPTIONS
+Every long option takes its value as
+.BI \-\-name= value
+or
+.BI "\-\-name " value\fR,
+short ones also attached, as in
+.BR \-n2 .
+Optional values of long options that could be mistaken for another option need the first form. Most
+options have a form with
+.B no\-
+in front that undoes them. The last one wins.
+.SS SEARCH
+.TP
+.B "\-x, \-\-extended; +x, \-\-no\-extended"
+Turn the search syntax on (default) or off. See
+.BR "SEARCH SYNTAX" .
+.TP
+.B "\-e, \-\-exact; +e, \-\-no\-exact"
+Match words as they are instead of fuzzily. A word in quotes is then fuzzy.
+.TP
+.B "\-i, \-\-ignore\-case; +i, \-\-no\-ignore\-case; \-\-smart\-case"
+Ignore case, respect it, or respect it only for words with capitals (default).
+.TP
+.BI \-\-literal
+Tell letters with accents from those without.
+.TP
+.BI \-\-scheme= SCHEME
+What makes a good match.
+.B default
+works for all input,
+.B path
+prefers matches in the file name, and
+.B history
+keeps the order of the input for equal scores and gives no bonus for special positions.
+.TP
+.BI \-\-algo= v1|v2
+Look for the first or for the best place of a match. The default is v2.
+.TP
+.BI "\-n, \-\-nth=" N[,..]
+Search only in these fields. See
+.BR "FIELD INDEX EXPRESSIONS" .
+.TP
+.BI \-\-with\-nth= "N[,..] | TEMPLATE"
+Show only these fields, or a text with fields in braces, such as
+.BR "'{1}: {3..}'" .
+The search sees the same text. What is printed is still the original line.
+.TP
+.BI \-\-accept\-nth= "N[,..] | TEMPLATE"
+Print only these fields when an item is accepted. In a template
+.B {n}
+is the number of the line, from 0.
+.TP
+.BI "\-d, \-\-delimiter=" REGEX
+What separates fields. Without it, blanks do, as in awk.
+.TP
+.B "+s, \-\-no\-sort"
+Keep matches in the order of the input.
+.TP
+.BI \-\-tail= NUM
+Keep only the last NUM items, for endless input.
+.TP
+.B \-\-disabled
+Don't search. Use it with a binding on
+.B change
+to let another program search. Also
+.BR \-\-phony .
+.TP
+.BI \-\-tiebreak= CRITERION[,..]
+How to order matches with the same score:
+.B length
+(shorter line first),
+.B chunk
+(shorter word around the match),
+.B pathname
+(match in the file name),
+.B begin
+(closer to the start),
+.B end
+(closer to the end) and
+.B index
+(earlier in the input), which is always the last one. The default is length.
+.SS INPUT/OUTPUT
+.TP
+.B \-\-read0
+Input items end with a NUL character, and so may contain newlines.
+.TP
+.B \-\-print0
+Print a NUL character after each item.
+.TP
+.B \-\-ansi
+Interpret color codes in the input.
+.TP
+.B \-\-sync
+Show the finder only when all input is read. Useful with bindings on
+.BR start .
+.TP
+.BI \-\-tty\-default= DEVICE\fR, \-\-no\-tty\-default
+The terminal to use if standard error is none (default: /dev/tty).
+.SS GLOBAL STYLE
+.TP
+.BI \-\-style= PRESET
+.B default\fR,
+.B minimal
+or
+.BR full ,
+the last one with an optional border style, as in
+.BR full:double .
+.TP
+.BI \-\-color= [BASE][,NAME[:COLOR][:ATTRIBUTE]]..
+Colors, separated by commas or blanks. See
+.BR COLORS .
+.TP
+.B \-\-no\-color
+The same as
+.BR \-\-color=bw .
+.TP
+.B \-\-no\-bold
+No bold text.
+.TP
+.B \-\-black
+Black background.
+.SS DISPLAY MODE
+.TP
+.BI \-\-height= [~][\-]N[%]
+Use only N lines, or a share of the screen, below the cursor.
+.BI \- N
+leaves N lines free. With
+.B ~
+the finder is only as high as the list needs.
+.TP
+.BI \-\-min\-height= N[+]
+The least height when \-\-height is a percentage. With
+.B +
+it is the height of the list, and other parts come on top. The default is 10+.
+.TP
+.BI "\-\-popup[=" OPTS "], \-\-tmux[=" OPTS ]
+Accepted so that settings for fzf keep working, but
+.B bff
+always runs in the current window.
+.SS LAYOUT
+.TP
+.BI \-\-layout= LAYOUT
+.B default
+puts the prompt at the bottom and lists upwards,
+.B reverse
+puts it at the top and lists downwards,
+.B reverse\-list
+puts it at the bottom and lists downwards.
+.B \-\-reverse
+is short for the second.
+.TP
+.BI "\-\-margin=" SPACE "\fR, \-\-padding=" SPACE
+Space outside and inside the border, in columns and lines or percent: one value for all sides, or
+.IR TB,RL ,
+.I T,RL,B
+or
+.IR T,R,B,L .
+.TP
+.BI \-\-border[= STYLE ]
+A border around the finder:
+.BR rounded ,
+.BR sharp ,
+.BR bold ,
+.BR block ,
+.BR thinblock ,
+.BR double ,
+.BR dashed ,
+.BR horizontal ,
+.BR vertical ,
+.BR top ,
+.BR bottom ,
+.BR left ,
+.BR right ,
+.B line
+or
+.BR none .
+.TP
+.BI \-\-border\-label= TEXT\fR,\ \-\-border\-label\-pos= N[:top|bottom]
+A text on the border, and its column: from the left, from the right if negative, or centered if 0.
+.SS LIST SECTION
+.TP
+.BI "\-m, \-\-multi[=" MAX ]
+Let the user select several items.
+.TP
+.B \-\-highlight\-line
+Highlight the current line over the full width.
+.TP
+.B \-\-cycle
+Moving past the end leads to the start.
+.TP
+.BI \-\-wrap[= char|word ]
+Wrap long lines.
+.BI \-\-wrap\-sign= TEXT
+starts each continued part.
+.TP
+.B \-\-no\-multi\-line
+Show an item with newlines on one line.
+.TP
+.B \-\-raw
+Show lines that don't match too.
+.TP
+.B \-\-track
+Stay on the current item when the list changes.
+.TP
+.BI \-\-id\-nth= N[,..]
+Fields by which an item is recognized after a reload, for \-\-track and selections.
+.TP
+.B \-\-tac
+Reverse the input.
+.TP
+.BI \-\-gap[= N ]
+Empty lines between items.
+.BI \-\-gap\-line[= TEXT ]
+draws a line in them.
+.TP
+.BI \-\-freeze\-left= N\fR,\ \-\-freeze\-right= N
+Fields at the start or end that stay visible when a line is scrolled sideways.
+.TP
+.B \-\-keep\-right
+Show the end of lines that are too long.
+.TP
+.BI \-\-scroll\-off= N
+Lines to keep visible above and below the current one.
+.TP
+.B \-\-no\-hscroll
+Don't scroll long lines sideways to show the match.
+.BI \-\-hscroll\-off= N
+is the number of columns kept to the right of it.
+.TP
+.BI \-\-jump\-labels= CHARS
+The labels of the
+.B jump
+action.
+.TP
+.BI \-\-pointer= TEXT\fR,\ \-\-marker= TEXT\fR,\ \-\-marker\-multi\-line= TEXT
+Signs for the current line, for selected lines, and for the first, middle and last line of a selected
+item with newlines.
+.TP
+.BI \-\-gutter= CHAR\fR,\ \-\-gutter\-raw= CHAR
+The left edge of the list, and of lines that don't match with \-\-raw.
+.TP
+.BI \-\-ellipsis= TEXT
+Shown where a line is cut.
+.TP
+.BI \-\-tabstop= N
+Width of a tab.
+.TP
+.BI \-\-scrollbar[= CHARS ]\fR,\ \-\-no\-scrollbar
+Characters for the scrollbars of the list, the preview and the second preview.
+.TP
+.BI \-\-list\-border[= STYLE ]\fR,\ \-\-list\-label= TEXT\fR,\ \-\-list\-label\-pos= N
+Border around the list.
+.SS INPUT SECTION
+.TP
+.B \-\-no\-input
+Hide the query. The
+.B show\-input
+action brings it back.
+.TP
+.BI \-\-prompt= TEXT
+Text before the query.
+.TP
+.BI \-\-info= STYLE
+Where the counters go:
+.BR default ,
+.BR right ,
+.BR hidden ,
+.B inline
+or
+.BR inline\-right ,
+the last two with an optional
+.IR :PREFIX .
+.TP
+.BI \-\-info\-command= COMMAND
+Its first line of output replaces the counters. It finds them in FZF_INFO.
+.TP
+.BI \-\-spinner= CHARS\fR,\ \-\-no\-spinner
+The pictures of the busy sign.
+.TP
+.BI \-\-separator= TEXT\fR,\ \-\-no\-separator
+The line next to the counters.
+.TP
+.BI \-\-ghost= TEXT
+Shown while the query is empty.
+.TP
+.B \-\-filepath\-word
+Movements by word stop at path separators.
+.TP
+.BI \-\-input\-border[= STYLE ]\fR,\ \-\-input\-label= TEXT\fR,\ \-\-input\-label\-pos= N
+Border around the query.
+.SS PREVIEW WINDOW
+.TP
+.BI \-\-preview= COMMAND
+Shows the output of a command for the current item. See
+.BR PLACEHOLDERS .
+.TP
+.BI \-\-preview\-window= OPTION[,..]
+.RS
+.TP
+.B "up, down, left, right, next"
+Position; right by default.
+.B next
+is beside the prompt.
+.TP
+.I SIZE[%]
+Lines, columns or percent. With 0 the command runs but nothing is shown.
+.TP
+.B "wrap, wrap\-word, follow, cycle, info, hidden"
+Wrap long lines; stay at the end of the output; scroll around; show the position; start hidden. Each has
+a form with
+.B no
+in front.
+.TP
+.BI border\- STYLE
+As with \-\-border.
+.BI \-\-preview\-border= STYLE
+is the same.
+.TP
+.I +SCROLL[OFFSETS][/DENOMINATOR]
+The first line to show: a number, a field such as
+.BR {2} ,
+or
+.BR {n} ;
+then numbers to add, such as
+.BR \-5 ;
+then the share of the height to go up. With
+.B +{2}+3/2
+the line in field 2 is in the middle, below a header of 3 lines.
+.TP
+.I ~LINES
+Lines at the top that don't scroll.
+.TP
+.B default
+Forget everything so far.
+.TP
+.I <SIZE(OPTIONS)
+Use these options instead when the preview would be smaller than SIZE.
+.RE
+.TP
+.BI \-\-preview\-label= TEXT\fR,\ \-\-preview\-label\-pos= N\fR,\ \-\-preview\-wrap\-sign= TEXT
+As for the finder itself.
+.TP
+.BI \-\-preview2= COMMAND
+A second preview below or beside the first. It has the same options:
+.BR \-\-preview2\-window ,
+without a position,
+.BR \-\-preview2\-border ,
+.BR \-\-preview2\-label ,
+.B \-\-preview2\-label\-pos
+and
+.BR \-\-preview2\-wrap\-sign .
+.SS HEADER AND FOOTER
+.TP
+.BI \-\-header= TEXT
+Lines that stay between prompt and list.
+.TP
+.BI \-\-header\-lines= N
+The first N items are a header and can't be selected.
+.TP
+.B \-\-header\-first
+Put the header on the other side of the prompt.
+.TP
+.BI \-\-header\-border[= STYLE ]\fR,\ \-\-header\-label= TEXT\fR,\ \-\-header\-label\-pos= N
+Border around the header. The style
+.B inline
+puts it inside the border of the list.
+.TP
+.BI \-\-header\-lines\-border[= STYLE ]
+A border of their own for the lines of \-\-header\-lines.
+.TP
+.BI \-\-footer= TEXT\fR,\ \-\-footer\-border[= STYLE ]\fR,\ \-\-footer\-label= TEXT\fR,\ \-\-footer\-label\-pos= N
+Lines at the far end of the list.
+.SS SCRIPTING
+.TP
+.BI "\-q, \-\-query=" TEXT
+Start with this query.
+.TP
+.B "\-1, \-\-select\-1; \-0, \-\-exit\-0"
+Accept the only match, or exit without any, before the finder is shown.
+.TP
+.BI "\-f, \-\-filter=" TEXT
+Print the matches and exit, without a terminal.
+.TP
+.B \-\-print\-query
+Print the query on a line before the items.
+.TP
+.BI \-\-expect= KEY[,..]
+Keys that accept as well. The first line of output says which one it was, and is empty for enter.
+.SS KEY/EVENT BINDING
+.TP
+.BI \-\-bind= BINDING[,..]
+See
+.BR "KEY AND EVENT BINDINGS" .
+.TP
+.BI \-\-toggle\-sort= KEY
+The same as
+.BI \-\-bind= KEY :toggle\-sort\fR.
+.SS ADVANCED
+.TP
+.BI \-\-with\-shell= COMMAND
+The shell, with flags, that runs all commands. The default is $SHELL \-c, or sh \-c.
+.TP
+.BI \-\-listen[= ADDRESS ]\fR,\ \-\-listen\-unsafe[= ADDRESS ]
+Not supported: bff refuses them.
+.TP
+.BI \-\-threads= N
+Number of search threads.
+.TP
+.BI \-\-bench= DURATION
+Not supported.
+.SS DIRECTORY TRAVERSAL
+.TP
+.BI \-\-walker= [file][,dir][,follow][,hidden]
+What to list without other input: files, directories, what links lead to, and what is in hidden
+directories. The default is file,follow,hidden.
+.TP
+.BI "\-\-walker\-root=" "DIR [..]"
+Where to start.
+.TP
+.BI \-\-walker\-skip= NAME[,..]
+Directories to leave out, by name or by the end of their path. The default is .git,node_modules.
+.SS HISTORY
+.TP
+.BI \-\-history= FILE
+Keep the queries of accepted searches in a file. Binds ctrl\-p and ctrl\-n to go through them.
+.TP
+.BI \-\-history\-size= N
+The most queries to keep (default: 1000).
+.SS SHELL INTEGRATION
+.TP
+.B \-\-bash
+Print the script for bash. In ~/.bashrc:
+.B eval """$(bff \-\-bash)"""
+.TP
+.B \-\-zsh
+Print the script for zsh. In ~/.zshrc:
+.B source <(bff \-\-zsh)
+.TP
+.BI \-\-link= DIR
+Make
+.IR DIR /fzf
+a link to bff, for editor plugins that start fzf. It works for programs that find DIR in PATH before
+the directory of another fzf. An existing file is never replaced.
+.TP
+.B \-\-doctor
+Show which programs, scripts and key bindings are active. Starts your shell once to ask it.
+.PP
+There are no scripts for fish
+.RB ( \-\-fish )
+and nushell
+.RB ( \-\-nushell )
+yet.
+.SS OTHERS
+.TP
+.B \-\-no\-mouse
+Leave the mouse to the terminal.
+.TP
+.B \-\-no\-unicode
+Draw with ASCII characters.
+.TP
+.B \-\-ambidouble
+Box-drawing characters are two columns wide.
+.SS HELP
+.TP
+.B \-\-version\fR,\ \fB\-\-help\fR,\ \fB\-\-man\fR,\ \fB\-\-compat
+Show the version, a summary, this page, or what differs from fzf.
+.SH ENVIRONMENT VARIABLES
+.TP
+.B FZF_DEFAULT_COMMAND
+Makes the list if standard input is a terminal.
+.TP
+.B FZF_DEFAULT_OPTS_FILE\fR,\ \fBFZF_DEFAULT_OPTS
+A file with options, and options. Both are read as a shell would read words, before the options of the
+command line. A # starts a comment.
+.TP
+.B NO_COLOR
+If set, the default is \-\-color=bw.
+.SH EXIT STATUS
+.nf
+0    an item was accepted
+1    there was no match
+2    error
+126  \fBbecome\fR was not allowed to run its command
+127  \fBbecome\fR did not find its command
+130  ended with ctrl\-c or esc
+.fi
+.SH FIELD INDEX EXPRESSIONS
+.nf
+1      first field
+\-1     last field
+3..5   fields 3 to 5
+2..    all but the first
+..\-3   all up to the third from the end
+\&..     all
+.fi
+.SH SEARCH SYNTAX
+Words are separated by spaces, and all of them have to match. A backslash makes a space part of a word.
+.nf
+
+abc      fuzzy match
+\(aqabc     contains abc
+\(aqabc\(aq    contains abc between word boundaries
+^abc     starts with abc
+abc$     ends with abc
+!abc     does not contain abc
+!^abc    does not start with abc
+!abc$    does not end with abc
+.fi
+.PP
+A single
+.B |
+between words means or:
+.BR "^core go$ | rb$ | py$" .
+.SH PLACEHOLDERS
+In commands these are replaced, quoted for the shell:
+.TP
+.B {}
+the current item;
+.B {2}
+or
+.B {1..3}
+some of its fields
+.TP
+.B {+}
+all selected items, or the current one;
+.B {*}
+all matches
+.TP
+.B {q}
+the query;
+.B {q:1}
+some of its words
+.TP
+.B {n}
+the number of the item, from 0
+.PP
+Flags go before the fields and can be combined:
+.B f
+writes the items to a temporary file and gives its path,
+.B r
+leaves out the quotes, and
+.B s
+keeps blanks around fields. A backslash before the brace turns a placeholder off.
+.SH VARIABLES FOR COMMANDS
+Commands find the state of the finder in their environment: FZF_QUERY, FZF_KEY, FZF_ACTION, FZF_PROMPT,
+FZF_GHOST, FZF_POINTER, FZF_NTH, FZF_WITH_NTH, FZF_CURRENT_ITEM, FZF_POS, FZF_TOTAL_COUNT,
+FZF_MATCH_COUNT, FZF_SELECT_COUNT, FZF_WRAP, FZF_INPUT_STATE, FZF_DIRECTION, FZF_LINES, FZF_COLUMNS,
+FZF_IDLE_TIME, FZF_IDLE_TIME_MS, FZF_BORDER_LABEL, FZF_LIST_LABEL, FZF_INPUT_LABEL, FZF_HEADER_LABEL,
+FZF_FOOTER_LABEL and FZF_PREVIEW_LABEL.
+.PP
+Previews also get FZF_PREVIEW_LINES, FZF_PREVIEW_COLUMNS, FZF_PREVIEW_TOP and FZF_PREVIEW_LEFT.
+.SH KEY AND EVENT BINDINGS
+.B "bff \-\-bind \(aqctrl\-j:accept,ctrl\-k:kill\-line,change:first\(aq"
+.PP
+A binding replaces the one the key had. With
+.B +
+before the first action it is added to it.
+.SS KEYS
+Any single character; ctrl\-a to ctrl\-z, ctrl\-space, ctrl\-\e, ctrl\-], ctrl\-^, ctrl\-/; alt\- with a
+character; ctrl\-alt\- with a letter; enter, space, tab, shift\-tab (btab), esc, backspace (bspace, bs),
+delete (del), insert, up, down, left, right, home, end, page\-up (pgup), page\-down (pgdn), f1 to f12;
+the arrows, home, end, delete and page keys also with shift\-, alt\-, ctrl\- and combinations;
+left\-click, right\-click, double\-click, scroll\-up, scroll\-down, preview\-scroll\-up,
+preview\-scroll\-down and their shift\- forms.
+.SS EVENTS
+.TP
+.B start
+the finder starts; the list may still be empty
+.TP
+.B load
+all input is read
+.TP
+.B result
+the matches of the current query are complete;
+.B result\-final
+only after all input is read
+.TP
+.B change
+the query has changed
+.TP
+.B focus
+another item is the current one
+.TP
+.B multi
+the selection has changed
+.TP
+.B one\fR,\ \fBzero
+there is exactly one match, or none
+.TP
+.B resize
+the size of the terminal has changed
+.TP
+.B backward\-eof
+backspace in an empty query
+.TP
+.B jump\fR,\ \fBjump\-cancel
+the end of the jump action
+.TP
+.B click\-header\fR,\ \fBclick\-footer
+a mouse click, with its place in FZF_CLICK_HEADER_LINE, _COLUMN, _WORD and _NTH, likewise for the footer
+.TP
+.BI every( N )
+every N seconds
+.SS ACTIONS
+Actions with a text are written
+.IR name(text) .
+If the text has parentheses that don't match, use other brackets
+.RI ( name[text] ,
+.IR name{text} ,
+.IR name<text> ),
+a sign on both sides
+.RI ( name~text~ ,
+with one of ~ ! @ # $ % ^ & * ; / |), or
+.IR name:text ,
+which takes everything up to the end of the argument.
+.PP
+.B Finish:
+accept, accept\-non\-empty, accept\-or\-print\-query, abort, cancel, close, become(...), print(...)
+.PP
+.B Move:
+up, down, up\-match, down\-match, up\-selected (prev\-selected), down\-selected (next\-selected), first (top),
+last, best, pos(...), page\-up, page\-down, half\-page\-up, half\-page\-down, offset\-up, offset\-down,
+offset\-middle, jump
+.PP
+.B Select:
+toggle, toggle\-in, toggle\-out, toggle\-all, select, deselect, select\-all, deselect\-all,
+clear\-multi (clear\-selection), change\-multi, change\-multi(...)
+.PP
+.B Edit the query:
+backward\-char, forward\-char, backward\-word, forward\-word, backward\-subword, forward\-subword,
+beginning\-of\-line, end\-of\-line, backward\-delete\-char, backward\-delete\-char/eof, delete\-char,
+delete\-char/eof, backward\-kill\-word, backward\-kill\-subword, kill\-word, kill\-subword, kill\-line,
+unix\-line\-discard, unix\-word\-rubout, yank, put, put(...), clear\-query, replace\-query, prev\-history,
+next\-history
+.PP
+.B Run commands:
+execute(...), execute\-silent(...), reload(...), reload\-sync(...), transform(...), wait, bg\-cancel
+.PP
+.B Change something to a text:
+change\-border\-label, change\-footer, change\-footer\-label, change\-ghost, change\-header,
+change\-header\-label, change\-header\-lines, change\-info\-command, change\-input\-label,
+change\-list\-label, change\-nth, change\-with\-nth, change\-pointer, change\-preview,
+change\-preview\-label, change\-preview\-window, change\-prompt, change\-query, search. Most have a form
+with
+.B transform\-
+instead of
+.B change\-
+that uses the output of a command, and one with
+.B bg\-transform\-
+that doesn't wait for it. Several alternatives for change\-nth, change\-with\-nth and
+change\-preview\-window are separated by | and used in turn.
+.PP
+.B Lists:
+toggle\-sort, toggle\-raw, enable\-raw, disable\-raw, toggle\-search, enable\-search, disable\-search,
+exclude, exclude\-multi, restore\-excluded, toggle\-track, toggle\-track\-current, track\-current,
+untrack\-current
+.PP
+.B Preview:
+preview(...), refresh\-preview, show\-preview, hide\-preview, toggle\-preview, toggle\-preview\-wrap,
+toggle\-preview\-wrap\-word, preview\-up, preview\-down, preview\-page\-up, preview\-page\-down,
+preview\-half\-page\-up, preview\-half\-page\-down, preview\-top, preview\-bottom. The second preview has
+the same actions with
+.B preview2
+in their names.
+.PP
+.B Screen:
+clear\-screen, toggle\-wrap, toggle\-wrap\-word, toggle\-multi\-line, toggle\-hscroll, toggle\-zoom, bell,
+show\-header, hide\-header, toggle\-header, show\-input, hide\-input, toggle\-input
+.PP
+.B Bindings:
+ignore, unbind(...), rebind(...), toggle\-bind(...), trigger(...)
+.PP
+.B transform
+runs a command whose output is itself a list of actions.
+.SH COLORS
+.B Bases:
+dark, light, base16 (16) and bw (no).
+.PP
+.B Names:
+fg, bg, hl, hl\-bg, and the same with current\- (fg+, bg+, hl+, hl\-bg+), selected\-, list\- and
+preview\- (preview2\-); gutter, alt\-gutter, alt\-bg, query, ghost, disabled, info, prompt, pointer, marker,
+spinner, header, footer, nth, nomatch; border and label, also with list\-, input\-, header\-, footer\-,
+preview\- and preview2\-; scrollbar, preview\-scrollbar, preview2\-scrollbar, separator, gap\-line;
+input\-bg, header\-bg and footer\-bg.
+.PP
+.B Values:
+\-1 (as the terminal), 0 to 255, #rrggbb, or black, red, green, yellow, blue, magenta, cyan, white and
+bright\- with these names.
+.PP
+.B Attributes:
+regular, strip, bold, dim, italic, underline (also \-double, \-curly, \-dotted, \-dashed), reverse,
+strikethrough.
+.PP
+.B "bff \-\-color=\(aqlight,fg+:bold,pointer:#e12672,border:gray\(aq"
+.SH EXAMPLES
+.nf
+# Edit a file that you pick
+vim "$(bff)"
+
+# See files while choosing
+bff \-\-preview \(aqhead \-$FZF_PREVIEW_LINES {}\(aq
+
+# Search in files with ripgrep as you type
+: | bff \-\-disabled \-\-ansi \-\-delimiter : \\
+    \-\-bind \(aqchange:reload:rg \-n \-\-color=always {q} || true\(aq \\
+    \-\-bind \(aqenter:become(vim {1} +{2})\(aq
+.fi
+.SH SEE ALSO
+fzf(1), whose shell scripts bff adapts. fzf is by Junegunn Choi.
+"##

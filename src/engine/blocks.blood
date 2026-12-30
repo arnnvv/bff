@@ -1,0 +1,121 @@
+/// The lines that a search found, copied together, so that a longer query only has to look at those.
+///
+/// Every key that makes the query longer can only lose matches. So a round leaves behind blocks with the lines
+/// it found, where they are few enough, and the next round scans the blocks in place of the chunks they came
+/// from. A block may hold lines that don't match, but never lacks one that does. That makes it safe to pass on
+/// a block which nobody got around to search, however many queries were typed since.
+namespace bff.engine
+
+/// All blocks of a round together take at most this much.
+pub const MOST_KEPT: u64 = 8 * 1024 * 1024
+/// A block is finished once it has this size.
+priv const BLOCK: u64 = 60000
+
+pub struct Block {
+    pub lines: bff.store.Chunk
+    /// Which record each line is, rising.
+    pub numbers: Vec<u64>
+    /// The chunks that need no search because of this block.
+    pub chunks: Vec<u64>
+}
+
+pub fn Block.size(b: Block) -> u64 { b.lines.end() + 8 * b.numbers.len() }
+
+/// Builds blocks, one source after the other.
+pub struct Gatherer {
+    priv text: Vec<u8>
+    priv numbers: Vec<u64>
+    priv chunks: Vec<u64>
+    /// The blocks that this one replaces.
+    priv replaced: Vec<u64>
+}
+
+pub fn Gatherer.new() -> Gatherer { Gatherer { text: [], numbers: [], chunks: [], replaced: [] } }
+
+/// Whether the block must be finished before lines from number `first` on can be added.
+pub fn Gatherer.is_full(g: Gatherer, first: u64) -> bool {
+    g.text.len() >= BLOCK || !g.numbers.is_empty() && first <= g.numbers[g.numbers.len() - 1]
+}
+
+/// Copies those lines of `text` that `kept` notes. The line after the first separator has number `first`.
+priv fn Gatherer.append(mut g: Gatherer, kept: bff.match.Kept, text: [u8], end: u64, first: u64, separator: u8) {
+    if g.text.is_empty() { g.text.push(separator) }
+    if kept.places.len() == kept.lines.len() {
+        for place in kept.places { g.text.push_bytes(text[place >> 32..(place & 0xffff_ffff) + 1]) }
+        return
+    }
+    let at: u64 = 1
+    let next = first
+    for line in kept.lines {
+        let from = bff.store.skip_records(text, at, line - next, end, separator)
+        at = bff.store.record_end(text, from, end, separator) + 1
+        g.text.push_bytes(text[from..at])
+        next = line + 1
+    }
+}
+
+/// Adds what is left of a chunk.
+pub fn Gatherer.add_chunk(mut g: Gatherer, kept: bff.match.Kept, n: u64, text: [u8], end: u64, first: u64, separator: u8) {
+    g.append(kept, text, end, first, separator)
+    for line in kept.lines { g.numbers.push(line) }
+    g.chunks.push(n)
+}
+
+/// Adds what is left of block `n`.
+pub fn Gatherer.add_block(mut g: Gatherer, kept: bff.match.Kept, n: u64, block: Block, separator: u8) {
+    g.append(kept, block.lines.raw(), block.lines.end(), 0, separator)
+    for line in kept.lines { g.numbers.push(block.numbers[line]) }
+    for chunk in block.chunks { g.chunks.push(chunk) }
+    g.replaced.push(n)
+}
+
+/// The blocks of one round.
+pub struct Blocks {
+    /// What the round before left. A block goes when a smaller one takes its place.
+    priv given: Vec<Option<std.sync.Shared<Block>>>
+    priv fresh: Vec<std.sync.Shared<Block>>
+}
+
+pub fn Blocks.new() -> Blocks { Blocks { given: Vec.new_linear<Option<std.sync.Shared<Block>>>(), fresh: Vec.new_linear<std.sync.Shared<Block>>() } }
+
+pub fn Blocks.release(move b: Blocks) {
+    let Blocks { given, fresh } = move b
+    given.drain_with({ move b => release_block(move b) })
+    fresh.drain_with({ move b => std.sync.Shared.release<Block>(move b) })
+}
+
+priv fn release_block(move block: Option<std.sync.Shared<Block>>) { if move block is .Some(b) { std.sync.Shared.release<Block>(move b) } }
+
+pub fn Blocks.len(b: Blocks) -> u64 { b.given.len_linear() }
+
+/// For the round after this one.
+pub fn Blocks.pass_on(b: Blocks) -> Blocks {
+    let next = Blocks.new()
+    for i in 0..b.given.len_linear() { if b.given[i] is .Some(block) { next.given.push_linear(.Some(std.sync.Shared.share<Block>(block))) } }
+    for i in 0..b.fresh.len_linear() { next.given.push_linear(.Some(std.sync.Shared.share<Block>(b.fresh[i]))) }
+    next
+}
+
+pub fn Blocks.share(b: Blocks, n: u64) -> Option<std.sync.Shared<Block>> { if b.given[n] is .Some(block) { .Some(std.sync.Shared.share<Block>(block)) } else { .None } }
+
+/// Calls `visit` with each block that the round started with.
+pub fn Blocks.each(b: Blocks, visit: |Block| -> ()) {
+    for i in 0..b.given.len_linear() { if b.given[i] is .Some(block) { std.sync.Shared.with<Block, ()>(block, { x: Block => visit(x) }) } }
+}
+
+/// Finishes the block, if there is one, and puts it in the place of those it replaces.
+pub fn Gatherer.finish(mut g: Gatherer, blocks: std.sync.Mutex<Blocks>, separator: u8) {
+    if g.chunks.is_empty() { return }
+    let block = std.sync.Shared.new<Block>(Block { lines: bff.store.Chunk.new(g.text.clone(), 0, separator), numbers: g.numbers.clone(), chunks: g.chunks.clone() })
+    let old: Vec<Option<std.sync.Shared<Block>>> = Vec.new_linear<Option<std.sync.Shared<Block>>>()
+    blocks.with { mut b: Blocks =>
+        b.fresh.push_linear(std.sync.Shared.share<Block>(block))
+        for n in g.replaced { old.push_linear(std.mem.replace(mut b.given[n], .None)) }
+    }
+    std.sync.Shared.release<Block>(move block)
+    old.drain_with({ move b => release_block(move b) })
+    g.text.clear()
+    g.numbers.clear()
+    g.chunks.clear()
+    g.replaced.clear()
+}

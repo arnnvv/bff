@@ -1,0 +1,227 @@
+/// A query compiled for the fast paths, which work on text with one byte per character.
+///
+/// ASCII text is that already. Other text is rewritten first (see `lane.blood`), so that every byte has the
+/// class of its character and equals a byte of the needle exactly if the characters match.
+namespace bff.match
+
+/// Characters of a needle that the block scans look at. Longer needles need a second look at each line.
+pub const MAX_ROWS: u64 = 32
+
+/// A character that no needle has becomes this plus its class.
+pub const OTHER: u8 = 0x80
+/// The needle's non-ASCII character number `j` becomes `SPECIAL + j`, and its upper case form 0x20 less.
+pub const SPECIAL: u8 = 0xE0
+priv const MAX_SPECIAL: u64 = 32
+
+/// How to rewrite text for needles with these flags.
+@derive(Copy, Eq)
+pub struct Lane { pub fold_case: bool, pub strip_accents: bool }
+
+pub struct Pattern {
+    pub kind: bff.query.Kind
+    pub text: Vec<u8>
+    pub lane: u64
+    pub fold_case: bool
+    /// Text bytes as they compare to `text`.
+    pub folded: [u8; 256]
+    /// Whether every line that the block scan finds matches.
+    pub sure: bool
+    /// The first `MAX_ROWS` characters, called rows.
+    pub rows: u64
+    /// The distinct ones among them. The first `letters` are compared with bit 0x20 set.
+    pub distinct: u64
+    pub letters: u64
+    pub bytes: [u8; 32]
+    /// Which distinct character each row is.
+    pub of_row: [u8; 32]
+    /// Rows with the same character as the row before.
+    pub repeats: [bool; 32]
+    /// The bonus that a row gets whatever comes before it.
+    pub floor: [i32; 32]
+    /// The rows that a text byte can match, as bits.
+    pub rows_of: [u32; 256]
+}
+
+/// Matches if one of the patterns does, or if none does and it is inverse.
+pub struct Alternative { pub inverse: bool, pub patterns: Vec<Pattern> }
+
+/// Classes and bonuses by byte. `last`: of equally good ends, the last one wins.
+pub struct Tables {
+    /// Eight times the class.
+    pub class: [u8; 256]
+    /// By the class before plus an eighth of the own class.
+    pub bonus: [i32; 64]
+    pub white: i32
+}
+
+pub struct Plan {
+    /// One alternative of each group must match.
+    pub groups: Vec<Vec<Alternative>>
+    pub lanes: Vec<Lane>
+    /// The needles' non-ASCII characters.
+    pub special: Vec<u32>
+    /// Stands for all white space beyond ASCII.
+    pub white: u8
+    pub tables: Tables
+    pub separator: u8
+    pub criteria: Vec<Criterion>
+    pub search: Search
+    pub ranked: bool
+    pub nth: Vec<bff.fields.Range>
+    /// Between fields; empty for runs of blanks.
+    pub delimiter: Vec<u8>
+    /// Just one fuzzy pattern, ranked by score and length alone.
+    pub simple: bool
+    pub by_length: bool
+    /// Whether the start of a match matters.
+    pub needs_start: bool
+    /// As in `bounds_of`.
+    pub clips: bool
+    /// For a simple plan.
+    pub loose: Option<Loose>
+}
+
+@inline(always)
+pub fn Tables.at(t: Tables, before: u8, byte: u8) -> i32 {
+    t.bonus[((t.class[before.to_u64()] | (t.class[byte.to_u64()] >> 3)) & 63).to_u64()]
+}
+
+@inline(always)
+pub fn Tables.is_white(t: Tables, byte: u8) -> bool { t.class[byte.to_u64()] == 0 }
+
+priv fn class_number(class: bff.text.Class) -> u8 {
+    match class { .White => 0, .NonWord => 1, .Delimiter => 2, .Lower => 3, .Upper => 4, .Letter => 5, .Number => 6 }
+}
+
+priv const CLASSES: [bff.text.Class; 7] = [.White, .NonWord, .Delimiter, .Lower, .Upper, .Letter, .Number]
+
+priv fn tables_of(scheme: Scheme, special: [u32], separator: u8) -> Tables {
+    let t = Tables { class: [0u8; 256], bonus: [0i32; 64], white: scheme.white.to_i32() }
+    for c in 0u64..128 { t.class[c] = class_number(scheme.class_of(c.to_u32())) * 8 }
+    for class in 0u64..7 { t.class[OTHER.to_u64() + class] = class.to_u8() * 8 }
+    for j in 0..special.len() {
+        t.class[SPECIAL.to_u64() + j] = class_number(bff.text.class_of(special[j])) * 8
+        t.class[SPECIAL.to_u64() + j - 32] = class_number(.Upper) * 8
+    }
+    // The separator is what comes before the first character.
+    t.class[separator.to_u64()] = class_number(scheme.start) * 8
+    for before in 0u64..7 { for class in 0u64..7 { t.bonus[before * 8 + class] = scheme.bonus(CLASSES[before], CLASSES[class]).to_i32() } }
+    t
+}
+
+priv fn Pattern.new(text: [u8], kind: bff.query.Kind, lane: u64, fold_case: bool, whole: bool, tables: Tables) -> Pattern {
+    let p = Pattern {
+        kind, text: text.to_vec(), lane, fold_case
+        folded: [0u8; 256]
+        sure: whole && (kind == .Fuzzy || kind == .Exact) && text.len() <= MAX_ROWS
+        rows: std.num.min(text.len(), MAX_ROWS), distinct: 0, letters: 0
+        bytes: [0u8; 32], of_row: [0u8; 32], repeats: [false; 32], floor: [0i32; 32], rows_of: [0u32; 256]
+    }
+    for c in 0u64..256 {
+        let is_upper = c >= 'A' && c <= 'Z' || c >= 0xC0 && c < SPECIAL.to_u64()
+        p.folded[c] = (if fold_case && is_upper { c + 32 } else { c }).to_u8()
+    }
+    for want_letters in [true, false] {
+        for row in 0..p.rows {
+            let c = text[row]
+            let is_letter = fold_case && (c >= 'a' && c <= 'z' || c >= SPECIAL)
+            if is_letter != want_letters { continue }
+            let d: u64 = 0
+            while d < p.distinct && p.bytes[d] != c { d += 1 }
+            if d == p.distinct {
+                p.bytes[d] = c
+                p.distinct += 1
+            }
+            p.of_row[row] = d.to_u8()
+            p.rows_of[c.to_u64()] |= 1u32 << row.to_u32()
+            if is_letter { p.rows_of[c.to_u64() - 32] |= 1u32 << row.to_u32() }
+        }
+        if want_letters { p.letters = p.distinct }
+    }
+    for row in 1..p.rows { p.repeats[row] = text[row] == text[row - 1] }
+    // After a lower case letter nothing but the own class can earn a bonus.
+    for row in 0..p.rows { p.floor[row] = tables.at('a', text[row]) }
+    p
+}
+
+/// The needle in bytes; its other characters go to `special`.
+priv fn compile_text(text: [u32], mut special: Vec<u32>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in text {
+        if c < 128 {
+            out.push(c.to_u8())
+            continue
+        }
+        let j = special.find_index({ x => x == c }) ?? special.len()
+        if j == special.len() { special.push(c) }
+        out.push(if j < MAX_SPECIAL { SPECIAL + j.to_u8() } else { SPECIAL })
+    }
+    out
+}
+
+/// Delimiters that mean the same in the rewritten text: ASCII without letters or digits.
+priv fn delimiter_bytes(delimiter: bff.fields.Delimiter) -> Option<Vec<u8>> {
+    match delimiter {
+        .Blank => .Some([]),
+        .Literal(bytes) => {
+            let plain = !bytes.is_empty() && bytes.all({ b => b < 128 && !(b >= '0' && b <= '9') && !((b | 32) >= 'a' && (b | 32) <= 'z') })
+            if plain { .Some(bytes.clone()) } else { .None }
+        },
+        .Pattern(_) => .None,
+    }
+}
+
+priv struct Compiler { priv lanes: Vec<Lane>, priv special: Vec<u32>, priv whole: bool, priv texts: Vec<(Vec<u8>, bff.query.Kind, u64, bool)> }
+
+priv fn Compiler.add(mut c: Compiler, needle: bff.query.Needle, kind: bff.query.Kind) -> u64 {
+    let lane = Lane { fold_case: needle.fold_case, strip_accents: needle.strip_accents }
+    let at = c.lanes.find_index({ x => x == lane }) ?? c.lanes.len()
+    if at == c.lanes.len() { c.lanes.push(lane) }
+    // Only here does fzf also strip the accents of a decomposed needle.
+    let text = if kind == .Equal && needle.strip_accents { bff.text.strip_accents(needle.text) } else { needle.text.clone() }
+    c.texts.push((compile_text(text, mut c.special), kind, at, needle.fold_case))
+    c.texts.len() - 1
+}
+
+/// `None` if the fast paths can't do it, and the reference must.
+pub fn Plan.new(query: bff.query.Query, scheme: Scheme, ranking: Ranking, ranked: bool, nth: [bff.fields.Range], delimiter: bff.fields.Delimiter, separator: u8) -> Option<Plan> {
+    let c = Compiler { lanes: [], special: [], whole: nth.is_empty(), texts: [] }
+    let shape: Vec<Vec<(bool, Vec<u64>)>> = []
+    for group in query.groups {
+        let alternatives: Vec<(bool, Vec<u64>)> = []
+        for term in group {
+            let patterns: Vec<u64> = [c.add(term.needle, term.kind)]
+            if term.decomposed is .Some(needle) { patterns.push(c.add(needle, term.kind)) }
+            alternatives.push((term.inverse, patterns))
+        }
+        shape.push(alternatives)
+    }
+    let between: Vec<u8> = if nth.is_empty() { [] } else { delimiter_bytes(delimiter)? }
+    if c.special.len() > MAX_SPECIAL || c.texts.any({ t => t.0.contains(separator) || t.0.is_empty() }) || between.contains(separator) { return .None }
+    // At least one of these is never part of a needle or delimiter, in practice.
+    let whites: Vec<u8> = ['\x0b', '\x0c', '\r']
+    let white = whites[whites.find_index({ b => b != separator && !between.contains(b) && !c.texts.any({ t => t.0.contains(b) }) })?]
+    let tables = tables_of(scheme, c.special, separator)
+    let groups: Vec<Vec<Alternative>> = []
+    for alternatives in shape {
+        let group: Vec<Alternative> = []
+        for (inverse, numbers) in alternatives {
+            let patterns: Vec<Pattern> = []
+            for n in numbers { patterns.push(Pattern.new(c.texts[n].0, c.texts[n].1, c.texts[n].2, c.texts[n].3, c.whole, tables)) }
+            group.push(Alternative { inverse, patterns })
+        }
+        groups.push(group)
+    }
+    let only_fuzzy = groups.len() == 1 && groups[0].len() == 1 && !groups[0][0].inverse && groups[0][0].patterns.len() == 1 && groups[0][0].patterns[0].kind == .Fuzzy
+    let criteria = ranking.criteria
+    let by_length = criteria.len() == 2 && criteria[1] == .Length
+    let simple = only_fuzzy && ranked && c.whole && !ranking.search.greedy && groups[0][0].patterns[0].sure && !ranking.search.backward && criteria[0] == .Score && (criteria.len() == 1 || by_length)
+    .Some(Plan {
+        loose: if simple { let p: view Pattern = groups[0][0].patterns[0]; Loose.of(p, c.lanes[p.lane], c.special) } else { .None }
+        simple, by_length
+        needs_start: criteria.any({ x => x == .Chunk || x == .Pathname || x == .Begin || x == .End })
+        clips: !(c.whole && query.is_single_fuzzy())
+        groups, lanes: c.lanes, special: c.special, white, tables, separator
+        criteria: criteria.clone(), search: ranking.search, ranked, nth: nth.to_vec(), delimiter: between
+    })
+}

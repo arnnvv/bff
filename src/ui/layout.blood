@@ -1,0 +1,539 @@
+/// Where everything goes on the screen. Follows fzf's rules, as its users' eyes and tests expect them.
+namespace bff.ui
+
+priv const MIN_WIDTH: i64 = 4
+
+/// What besides the options decides the layout.
+@derive(Copy, Eq, Show)
+pub struct Facts {
+    pub header_shown: bool = true
+    /// Keep a row for the list: there are items, or there may be.
+    pub list_row: bool = true
+    /// A preview command is set, or some action may open the preview.
+    pub previewer: bool = false
+    /// A preview is to be shown unless the window is hidden.
+    pub preview: bool = false
+    /// Show the preview window for one command even if it is hidden.
+    pub forced: bool = false
+}
+
+pub struct Windows {
+    pub outer: Option<Frame>
+    pub list_frame: Option<Frame>
+    pub list: Area
+    pub input_frame: Option<Frame>
+    /// None if the input is part of the list area.
+    pub input: Option<Area>
+    pub header_frame: Option<Frame>
+    /// None if the header is part of the list area.
+    pub header: Option<Area>
+    pub header_lines_frame: Option<Frame>
+    pub header_lines: Option<Area>
+    pub footer_frame: Option<Frame>
+    pub footer: Option<Area>
+    pub preview_frame: Option<Frame>
+    pub preview: Option<Area>
+    /// The `alternative` preview window is the one in use.
+    pub alternative: bool
+    pub sections: Vec<Section>
+    pub header_section: Option<u64>
+    pub footer_section: Option<u64>
+    pub header_lines_border: bff.cli.Border
+    /// A line separates the input from the list.
+    pub separator: bool
+}
+
+/// The space inside the margins, the outer border and the padding.
+@derive(Copy)
+priv struct Fitted {
+    /// Inside the margins alone.
+    priv outer: Area
+    priv top: i64
+    priv left: i64
+    priv width: i64
+    priv height: i64
+    priv min_list: i64
+    priv min_preview: i64
+}
+
+pub fn is_above_or_below(w: bff.cli.PreviewWindow) -> bool { w.size.value > 0.0 && w.edge is .Up | .Down | .Next }
+
+/// The sides that a preview border has, `Line` being the one that faces the list.
+pub fn preview_border(w: bff.cli.PreviewWindow, layout: bff.cli.Layout) -> bff.cli.Border {
+    if !(w.border is .Line) { return w.border }
+    match w.edge {
+        .Up => .Bottom,
+        .Down => .Top,
+        .Left => .Right,
+        .Right => .Left,
+        .Next => if layout is .Reverse { .Bottom } else { .Top },
+    }
+}
+
+/// Gives borders that depend on the layout their final form. `full` is without `--height`.
+pub fn resolve_borders(mut o: bff.cli.Options, full: bool) {
+    let reverse = o.layout is .Reverse
+    if o.border is .Line { o.border = if full { .None } else { .Top } }
+    if o.input_border is .Line { o.input_border = if reverse { .Bottom } else { .Top } }
+    // Sections inside the list frame need both of its lines.
+    if !(has_top(o.list_border) && has_bottom(o.list_border)) {
+        if o.header_border is .Inline { o.header_border = .Line }
+        if o.header_lines_border is .Inline { o.header_lines_border = .Line }
+        if o.footer_border is .Inline { o.footer_border = .Line }
+    }
+    if o.header_border is .Line { o.header_border = if reverse { .Bottom } else { .Top } }
+    if o.header_lines_border is .Line { o.header_lines_border = if o.layout is .Default { .Top } else { .Bottom } }
+    if o.footer_border is .Line { o.footer_border = if reverse { .Top } else { .Bottom } }
+}
+
+pub fn header_rows(o: bff.cli.Options, f: Facts) -> i64 {
+    if f.header_shown { (o.header.len() + o.header_lines).to_i64() } else { 0 }
+}
+
+/// Whether `--header-lines` have an area of their own, and its border.
+priv fn header_lines_border(o: bff.cli.Options, f: Facts) -> (bool, bff.cli.Border) {
+    if !f.header_shown || o.header_lines == 0 { return (false, .None) }
+    if !(o.header_lines_border is .Unset) { return (true, o.header_lines_border) }
+    let only = o.header.is_empty()
+    let border: bff.cli.Border = if only && !(o.header_border is .None) { o.header_border } else { .Phantom }
+    if o.layout is .ReverseList { return (true, border) }
+    if only {
+        if o.header_first && border is .Phantom { (true, border) } else { (false, o.header_border) }
+    } else if o.header_first { (true, border) } else { (false, .None) }
+}
+
+priv fn has_header_area(o: bff.cli.Options, f: Facts) -> bool {
+    if !f.header_shown { return false }
+    if header_lines_border(o, f).0 { return !o.header.is_empty() }
+    if !(o.header_border is .None) || o.header_first { return header_rows(o, f) > 0 }
+    !(o.input_border is .None)
+}
+
+/// Whether the border `b` of what is next to the input has a line facing it.
+priv fn faces_input(layout: bff.cli.Layout, b: bff.cli.Border) -> bool {
+    b is .Inline || if layout is .Reverse { has_top(b) } else { has_bottom(b) }
+}
+
+/// Whether every preview layout puts a line next to the input. `active` is the one in use.
+priv fn preview_faces_input(o: bff.cli.Options, window: bff.cli.PreviewWindow, active: bool) -> bool {
+    let ok = window.edge is .Next && !(window.hidden && active) && window.size.value > 0.0
+        && faces_input(o.layout, preview_border(window, o.layout))
+    ok && if window.alternative is .Some(other) { preview_faces_input(o, other.view().window, active) } else { true }
+}
+
+priv fn uses_next(window: bff.cli.PreviewWindow) -> bool {
+    window.edge is .Next || if window.alternative is .Some(other) { uses_next(other.view().window) } else { false }
+}
+
+/// Whether some border already separates the input from the list.
+priv fn is_separated(o: bff.cli.Options, f: Facts, drawn: bool) -> bool {
+    if if o.layout is .Reverse { has_bottom(o.input_border) } else { has_top(o.input_border) } { return true }
+    if f.previewer && uses_next(o.preview.window) {
+        return !o.preview.command.is_empty() && preview_faces_input(o, o.preview.window, drawn)
+    }
+    let (lines_area, lines_border) = header_lines_border(o, f)
+    let header_area = has_header_area(o, f)
+    if !(o.preview.window.edge is .Next) && o.input_border is .None && !header_area && !lines_area { return false }
+    if header_area && header_rows(o, f) > 0 && !o.header_first && !(o.header_border is .Inline) {
+        return faces_input(o.layout, o.header_border)
+    }
+    if lines_area && !(o.layout is .ReverseList) && (header_area || !o.header_first) { return faces_input(o.layout, lines_border) }
+    faces_input(o.layout, o.list_border)
+}
+
+/// `drawn` is false when testing whether a preview layout fits.
+pub fn has_separator(o: bff.cli.Options, f: Facts, drawn: bool) -> bool {
+    if o.separator is .Some(text) { !text.is_empty() } else { !is_separated(o, f, drawn) }
+}
+
+/// Whether the input takes only the row of the prompt.
+priv fn is_one_line(info: bff.cli.InfoStyle, separator: bool) -> bool {
+    match info {
+        .Inline => true,
+        .Hidden | .InlineRight => !separator,
+        .Default | .Right => false,
+    }
+}
+
+pub fn input_rows(o: bff.cli.Options, f: Facts, drawn: bool) -> i64 {
+    if o.no_input { return 0 }
+    border_lines(o.input_border) + if is_one_line(o.info, has_separator(o, f, drawn)) { 1 } else { 2 }
+}
+
+priv fn has_scrollbar(o: bff.cli.Options) -> bool { if o.scrollbar is .Some(text) { !text.is_empty() } else { true } }
+
+priv fn min_preview_width(o: bff.cli.Options, w: bff.cli.PreviewWindow) -> i64 {
+    let border = preview_border(w, o.layout)
+    1 + border_columns(border) + one(w.edge is .Left | .Right && has_scrollbar(o) && !has_right(border))
+}
+
+priv fn min_preview_height(o: bff.cli.Options, w: bff.cli.PreviewWindow) -> i64 { 1 + border_lines(preview_border(w, o.layout)) }
+
+/// A size out of `base` that leaves `others` for the rest but is at least `least`.
+priv fn size_of(base: i64, size: bff.cli.Size, others: i64, least: i64) -> i64 {
+    let most = std.num.max(base - others, least)
+    let wanted = if size.percent { (base.to_f64() * 0.01 * size.value).to_i64() } else { size.value.to_i64() + least - 1 }
+    std.num.clamp(wanted, least, most)
+}
+
+priv fn preview_size(o: bff.cli.Options, w: bff.cli.PreviewWindow, fitted: Fitted) -> i64 {
+    if is_above_or_below(w) { return size_of(fitted.height, w.size, fitted.min_list, fitted.min_preview) }
+    let list = MIN_WIDTH + 2 * one(has_left(o.list_border)) + one(has_right(o.list_border))
+    size_of(fitted.width, w.size, list, min_preview_width(o, w))
+}
+
+priv fn in_cells(size: bff.cli.Size, whole: i64) -> i64 {
+    if size.percent { (whole.to_f64() * size.value * 0.01).to_i64() } else { size.value.to_i64() }
+}
+
+/// What is taken from the two ends of an axis: the margin, and all of margin, border and padding.
+@derive(Copy)
+priv struct Ends { priv outside: (i64, i64), priv inside: (i64, i64) }
+
+/// Shrinks margins and paddings so that `least` is left between them.
+priv fn squeeze(whole: i64, least: i64, margins: (i64, i64), paddings: (i64, i64), borders: (i64, i64)) -> Ends {
+    let room = std.num.max(whole - least - borders.0 - borders.1, 0)
+    let wanted = margins.0 + margins.1 + paddings.0 + paddings.1
+    let outside = if wanted > room { (room * margins.0 / wanted, room * margins.1 / wanted) } else { margins }
+    let padding = if wanted > room { (room * paddings.0 / wanted, room * paddings.1 / wanted) } else { paddings }
+    Ends { outside, inside: (outside.0 + borders.0 + padding.0, outside.1 + borders.1 + padding.1) }
+}
+
+priv fn fit_inside(o: bff.cli.Options, f: Facts, columns: i64, rows: i64, preview: Option<view bff.cli.PreviewWindow>, input: i64) -> Fitted {
+    let min_width = MIN_WIDTH
+    let min_preview: i64 = 0
+    let beside: i64 = 0
+    if preview is .Some(w) && w.size.value > 0.0 {
+        if is_above_or_below(w) {
+            min_preview = min_preview_height(o, w)
+            min_width = std.num.max(min_preview_width(o, w), MIN_WIDTH)
+        } else {
+            beside = min_preview_height(o, w)
+            min_width += min_preview_width(o, w)
+        }
+    }
+    let list = input + border_lines(o.list_border) + one(f.list_row)
+    // The margins make room for a header inside the list only if it fits at all.
+    if !has_header_area(o, f) && !header_lines_border(o, f).0 {
+        let header = header_rows(o, f)
+        if list + header + min_preview <= rows - border_lines(o.border) { list += header }
+    }
+    let across = squeeze(
+        columns
+        min_width
+        (in_cells(o.margin.left, columns), in_cells(o.margin.right, columns))
+        (in_cells(o.padding.left, columns), in_cells(o.padding.right, columns))
+        (2 * one(has_left(o.border)), 2 * one(has_right(o.border)))
+    )
+    let down = squeeze(
+        rows
+        std.num.max(beside, list + min_preview)
+        (in_cells(o.margin.top, rows), in_cells(o.margin.bottom, rows))
+        (in_cells(o.padding.top, rows), in_cells(o.padding.bottom, rows))
+        (one(has_top(o.border)), one(has_bottom(o.border)))
+    )
+    Fitted {
+        outer: Area.new(down.outside.0, across.outside.0, columns - across.outside.0 - across.outside.1, rows - down.outside.0 - down.outside.1, PLAIN)
+        top: down.inside.0
+        left: across.inside.0
+        width: columns - across.inside.0 - across.inside.1
+        height: rows - down.inside.0 - down.inside.1
+        min_list: list
+        min_preview
+    }
+}
+
+/// Picks the preview layout for this size, and fits everything around it.
+priv fn choose(o: bff.cli.Options, f: Facts, columns: i64, rows: i64) -> (bool, Fitted) {
+    let main = o.preview.window
+    let input = input_rows(o, f, true)
+    let shown = f.preview || f.forced
+    if shown && main.size.value > 0.0 && main.alternative is .Some(other) {
+        // Neither hiding the preview nor an empty list may switch layouts.
+        let fitted = fit_inside(o, Facts { list_row: true, ..f }, columns, rows, .Some(main), input_rows(o, f, false))
+        if preview_size(o, main, fitted) < other.view().threshold.to_i64() {
+            let window = other.view().window
+            return (true, fit_inside(o, f, columns, rows, if window.hidden && !f.forced { .None } else { .Some(window) }, input))
+        }
+        if !main.hidden && f.list_row { return (false, fitted) }
+    }
+    let used = shown && (!main.hidden || f.forced)
+    (false, fit_inside(o, f, columns, rows, if used { .Some(main) } else { .None }, input))
+}
+
+/// The heights of the parts around the list. The inline ones are inside the list frame.
+@derive(Copy)
+priv struct Stack {
+    priv input: i64
+    priv header: i64
+    priv header_lines: i64
+    priv footer: i64
+    priv inline_header: i64
+    priv inline_lines: i64
+    priv inline_footer: i64
+    /// Rows left for the preview to grow into.
+    priv spare: i64
+}
+
+/// Rows for a section inside the list frame with its line, 0 if there is no room.
+priv fn take_inline(mut spare: i64, wanted: i64) -> i64 {
+    if spare < 2 { return 0 }
+    let rows = std.num.clamp(wanted, 1, spare - 1)
+    spare -= rows + 1
+    rows
+}
+
+priv fn take(mut spare: i64, wanted: i64) -> i64 {
+    let rows = std.num.clamp(wanted, 0, std.num.max(spare, 0))
+    spare -= rows
+    rows
+}
+
+priv fn Stack.new(o: bff.cli.Options, f: Facts, fitted: Fitted, areas: Areas) -> Stack {
+    let spare = fitted.height - fitted.min_list - fitted.min_preview
+    let s = Stack { input: 0, header: 0, header_lines: 0, footer: 0, inline_header: 0, inline_lines: 0, inline_footer: 0, spare: 0 }
+    if areas.input { s.input = std.num.clamp(input_rows(o, f, true), 0, std.num.max(fitted.height, 0)) }
+    if areas.header {
+        let rows = header_rows(o, f) - if areas.header_lines { o.header_lines.to_i64() } else { 0 }
+        if o.header_border is .Inline { s.inline_header = take_inline(mut spare, rows) }
+        else { s.header = take(mut spare, rows + border_lines(o.header_border)) }
+    }
+    if areas.header_lines {
+        let rows = o.header_lines.to_i64()
+        if areas.lines_border is .Inline { s.inline_lines = take_inline(mut spare, rows) }
+        else { s.header_lines = take(mut spare, rows + border_lines(areas.lines_border)) }
+    }
+    if areas.footer {
+        let rows = o.footer.len().to_i64()
+        if o.footer_border is .Inline { s.inline_footer = take_inline(mut spare, rows) }
+        else { s.footer = take(mut spare, rows + border_lines(o.footer_border)) }
+    }
+    s.spare = std.num.max(spare, 0)
+    s
+}
+
+/// Which parts have an area of their own.
+@derive(Copy)
+priv struct Areas {
+    priv input: bool
+    priv header: bool
+    priv header_lines: bool
+    priv lines_border: bff.cli.Border
+    priv footer: bool
+}
+
+priv fn Areas.new(o: bff.cli.Options, f: Facts, window: bff.cli.PreviewWindow) -> Areas {
+    let header = has_header_area(o, f)
+    let (header_lines, lines_border) = header_lines_border(o, f)
+    let input = !o.no_input && (!(o.input_border is .None) || header || header_lines || window.edge is .Next)
+    Areas { input, header, header_lines, lines_border, footer: !o.footer.is_empty() }
+}
+
+/// The rows a section with its line takes.
+priv fn with_line(rows: i64) -> i64 { if rows > 0 { rows + 1 } else { 0 } }
+
+/// The area inside a frame. It is never wider than the list, whose text the sections line up with.
+priv fn Frame.inside(f: Frame, o: bff.cli.Options, list: Area, shift: i64) -> Area {
+    let a = f.area
+    let left = a.left + shift + 2 * one(has_left(f.border))
+    let width = a.width - border_columns(f.border) - shift + one(has_right(f.border))
+    let indent = 2 * one(has_left(o.list_border)) - 2 * one(has_left(f.border) || (f.border is .Inline && has_left(o.list_border)))
+    Area.new(a.top + one(has_top(f.border)), left, std.num.min(width, list.width + std.num.max(indent, 0)), a.height - border_lines(f.border), a.pen)
+}
+
+/// A place next to the list, `rows` high.
+@derive(Copy)
+priv struct Slot { priv top: i64, priv rows: i64 }
+
+@derive(Copy)
+priv struct Outline {
+    priv input: i64
+    priv header: i64
+    priv header_lines: i64
+    priv footer: i64
+    priv preview: i64
+}
+
+/// The first rows of the parts above and below the list block `top..bottom`.
+priv fn Outline.new(o: bff.cli.Options, s: Stack, areas: Areas, top: i64, bottom: i64, next: i64) -> Outline {
+    let first = o.header_first && ((areas.header && !(o.header_border is .Inline)) || (areas.header_lines && !(areas.lines_border is .Inline)))
+    // --header-lines trade places with the input only without another header.
+    let lines_first = first && o.header.is_empty()
+    match o.layout {
+        .Default => {
+            let lines = if lines_first { bottom + s.input + next } else { bottom }
+            let header = if first { bottom + s.header_lines + next + s.input } else { bottom + s.header_lines }
+            let input = if !first { bottom + s.header_lines + s.header + next }
+                else if areas.header && areas.header_lines { bottom + next + s.header_lines } else { bottom + next }
+            Outline { input, header, header_lines: lines, footer: top - s.footer, preview: input - next }
+        },
+        .Reverse => {
+            let start = top - s.input - s.header - s.header_lines - next
+            let lines = if lines_first { top - s.header_lines - s.input - next } else { top - s.header_lines }
+            let header = if first { start } else { top - s.header - s.header_lines }
+            let input = if !first { start }
+                else if areas.header && areas.header_lines { top - s.input - next - s.header_lines } else { top - s.input - next }
+            Outline { input, header, header_lines: lines, footer: bottom, preview: input + s.input }
+        },
+        .ReverseList => {
+            let input = if first { bottom + next } else { bottom + s.header + next }
+            let header = if first { bottom + s.input + next } else { bottom }
+            Outline { input, header, header_lines: top - s.header_lines, footer: top - s.footer - s.header_lines, preview: input - next }
+        },
+    }
+}
+
+pub fn arrange(o: bff.cli.Options, f: Facts, palette: Palette, columns: u64, rows: u64) -> Windows {
+    let (alternative, fitted) = choose(o, f, columns.to_i64(), rows.to_i64())
+    let window: view bff.cli.PreviewWindow = if alternative && o.preview.window.alternative is .Some(other) { other.view().window } else { o.preview.window }
+    let areas = Areas.new(o, f, window)
+    let stack = Stack.new(o, f, fitted, areas)
+    let showing = (f.preview || f.forced) && window.size.value > 0.0 && (!window.hidden || f.forced)
+    let size = if showing { preview_size(o, window, fitted) } else { 0 }
+    let border = preview_border(window, o.layout)
+    let vertical = showing && is_above_or_below(window)
+    if vertical { size = std.num.clamp(size, fitted.min_preview, fitted.min_preview + stack.spare) }
+
+    // The block of the list with what is above and below it, beside or above the preview.
+    let top = fitted.top
+    let left = fitted.left
+    let width = fitted.width
+    let height = fitted.height
+    let frame_left = has_left(o.list_border)
+    let bordered = !(o.list_border is .None)
+    // Without another border on the right, the list and its scrollbar reach up to the outer one.
+    let stretch = has_right(o.border) && !has_right(o.list_border) && !has_right(o.input_border)
+        && (!f.header_shown || !has_right(o.header_border) || header_rows(o, f) == 0)
+    let above = one(o.layout is .Reverse) * (stack.input + stack.header)
+        + if o.layout is .Default { 0 } else { stack.header_lines } + if o.layout is .Reverse { 0 } else { stack.footer }
+    let around = stack.input + stack.header + stack.header_lines + stack.footer
+    let preview_left = left
+    let gap: i64 = 0
+    if vertical {
+        if stretch && !has_right(border) { width += 1 }
+        if window.edge is .Up || (window.edge is .Next && o.layout is .Reverse) { top += size }
+        height -= size
+    } else if showing && window.edge is .Left {
+        left += size
+        width -= size
+        gap = one(!bordered)
+        if has_right(o.border) && !bordered { width += 1 }
+    } else if showing {
+        if has_right(o.border) && !has_right(border) { width += 1 }
+        preview_left = left + width - size
+        width -= size
+    } else if stretch {
+        width += 1
+    }
+    let block = Area.new(top + above, left + gap, width - gap, height - around, palette.pen(.ListBorder, .ListBg))
+    let inner = Area.new(
+        block.top + one(has_top(o.list_border))
+        block.left + 2 * one(frame_left)
+        block.width - 2 * one(frame_left) - one(has_right(o.list_border))
+        block.height - border_lines(o.list_border)
+        palette.normal
+    )
+    let w = Windows {
+        outer: .None, list_frame: .None, list: inner, input_frame: .None, input: .None
+        header_frame: .None, header: .None, header_lines_frame: .None, header_lines: .None
+        footer_frame: .None, footer: .None, preview_frame: .None, preview: .None
+        alternative, sections: [], header_section: .None, footer_section: .None
+        header_lines_border: areas.lines_border, separator: has_separator(o, f, true)
+    }
+    if bordered { w.list_frame = .Some(Frame { area: block, border: o.list_border, pen: palette.pen(.ListBorder, .ListBg), unicode: o.unicode }) }
+    if bordered { w.place_inline(o, stack, block, palette) }
+    let next = if vertical && window.edge is .Next { size } else { 0 }
+    let outline = Outline.new(o, stack, areas, block.top, block.top + block.height, next)
+    w.place_around(o, areas, stack, outline, block, palette)
+    if !(o.border is .None) { w.outer = .Some(Frame { area: fitted.outer, border: o.border, pen: palette.pen(.Border, .Bg), unicode: o.unicode }) }
+    if showing {
+        let frame = match window.edge {
+            .Up => Area.new(fitted.top, left, width, size, PLAIN),
+            .Down => Area.new(fitted.top + height, left, width, size, PLAIN),
+            .Next => Area.new(outline.preview, left, width, size, PLAIN),
+            .Left | .Right => Area.new(fitted.top, if window.edge is .Left { fitted.left } else { preview_left }, size, fitted.height, PLAIN),
+        }
+        w.place_preview(o, window, border, frame, palette)
+    }
+    w
+}
+
+/// Puts the inline sections into the list frame and shrinks the list by them.
+priv fn Windows.place_inline(mut w: Windows, o: bff.cli.Options, s: Stack, block: Area, palette: Palette) {
+    let header_pen = palette.pen(.HeaderBorder, .HeaderBg)
+    let footer_pen = palette.pen(.FooterBorder, .FooterBg)
+    let header_text = palette.pen(.Header, .HeaderBg)
+    let footer_text = palette.pen(.Footer, .FooterBg)
+    // From the edge of the frame inwards.
+    let reverse = o.layout is .Reverse
+    let lines_above = !(o.layout is .Default)
+    if s.inline_header > 0 {
+        w.header = .Some(w.take_section(block, s.inline_header, reverse, header_pen, header_text))
+        w.header_section = .Some(w.sections.len() - 1)
+    }
+    let footer_first = o.layout is .ReverseList
+    if s.inline_footer > 0 && footer_first { w.place_footer_section(block, s, true, footer_pen, footer_text) }
+    if s.inline_lines > 0 { w.header_lines = .Some(w.take_section(block, s.inline_lines, lines_above, header_pen, header_text)) }
+    if s.inline_footer > 0 && !footer_first { w.place_footer_section(block, s, !reverse, footer_pen, footer_text) }
+}
+
+priv fn Windows.place_footer_section(mut w: Windows, block: Area, s: Stack, above: bool, pen: Pen, text: Pen) {
+    w.footer = .Some(w.take_section(block, s.inline_footer, above, pen, text))
+    w.footer_section = .Some(w.sections.len() - 1)
+}
+
+/// Cuts a section and its line off one end of the list and returns the section's area.
+priv fn Windows.take_section(mut w: Windows, block: Area, rows: i64, above: bool, pen: Pen, text: Pen) -> Area {
+    let list = w.list
+    let outermost = true
+    for other in w.sections { if other.above == above { outermost = false } }
+    let from = if above { list.top } else { list.top + list.height - rows }
+    let line = if above { from + rows } else { from - 1 }
+    w.sections.push(Section { from: from - block.top, to: from + rows - block.top, line: line - block.top, above, outermost, pen })
+    w.list = Area.new(if above { list.top + rows + 1 } else { list.top }, list.left, list.width, list.height - rows - 1, list.pen)
+    Area.new(from, list.left, list.width, rows, text)
+}
+
+/// Puts the sections around the list.
+priv fn Windows.place_around(mut w: Windows, o: bff.cli.Options, areas: Areas, s: Stack, at: Outline, block: Area, palette: Palette) {
+    let whole = Frame { area: block, border: .None, pen: PLAIN, unicode: o.unicode }
+    if areas.input {
+        let shift = 2 * one(!has_left(o.input_border) && has_left(o.list_border))
+        let frame = whole.part(at.input, s.input, o.input_border, palette.pen(.InputBorder, .InputBg))
+        w.input = .Some(frame.inside(o, w.list, shift).in_pen(palette.pen(.Input, .InputBg)))
+        w.input_frame = .Some(frame)
+    }
+    if areas.header && !(o.header_border is .Inline) {
+        let frame = whole.part(at.header, s.header, o.header_border, palette.pen(.HeaderBorder, .HeaderBg))
+        w.header = .Some(frame.inside(o, w.list, 0).in_pen(palette.pen(.Header, .HeaderBg)))
+        w.header_frame = .Some(frame)
+    }
+    if areas.header_lines && !(areas.lines_border is .Inline) {
+        let frame = whole.part(at.header_lines, s.header_lines, areas.lines_border, palette.pen(.HeaderBorder, .HeaderBg))
+        w.header_lines = .Some(frame.inside(o, w.list, 0).in_pen(palette.pen(.Header, .HeaderBg)))
+        w.header_lines_frame = .Some(frame)
+    }
+    if areas.footer && !(o.footer_border is .Inline) {
+        let frame = whole.part(at.footer, s.footer, o.footer_border, palette.pen(.FooterBorder, .FooterBg))
+        w.footer = .Some(frame.inside(o, w.list, 0).in_pen(palette.pen(.Footer, .FooterBg)))
+        w.footer_frame = .Some(frame)
+    }
+}
+
+/// Another frame as wide as this one.
+priv fn Frame.part(f: Frame, top: i64, rows: i64, border: bff.cli.Border, pen: Pen) -> Frame {
+    Frame { area: Area.new(top, f.area.left, f.area.width, rows, pen), border, pen, unicode: f.unicode }
+}
+
+priv fn Area.in_pen(a: Area, pen: Pen) -> Area { Area { pen: Pen { attributes: 0, ..pen }, ..a } }
+
+priv fn Windows.place_preview(mut w: Windows, o: bff.cli.Options, window: bff.cli.PreviewWindow, border: bff.cli.Border, area: Area, palette: Palette) {
+    let pen = palette.pen(.PreviewBorder, .PreviewBg)
+    let area = Area.new(area.top, area.left, area.width, area.height, pen)
+    w.preview_frame = .Some(Frame { area, border, pen, unicode: o.unicode })
+    // The scrollbar needs a column even without a border on the right.
+    let edge = border_columns(border) + one(has_scrollbar(o) && !has_right(border))
+    let text = Area.new(
+        area.top + one(has_top(border)), area.left + 2 * one(has_left(border)), area.width - edge, area.height - border_lines(border), PLAIN)
+    w.preview = .Some(text.in_pen(palette.pen(.PreviewFg, .PreviewBg)))
+}

@@ -1,0 +1,483 @@
+/// The search threads and what they share.
+///
+/// A round is one scan of some chunks for one query. Workers claim its chunks one by one and add what they
+/// found to the state when none is left. Whoever adds the last part publishes the answer and starts the next
+/// round if records arrived in the meantime. A new query replaces the round; workers still busy with the old
+/// one stop after their current chunk, and what they found is dropped.
+namespace bff.engine
+
+/// The result of a query over the records up to some moment.
+pub struct Answer {
+    priv query_rev: u64
+    priv version: u64
+    /// Records `first..first + total` were searched.
+    priv first: u64
+    priv total: u64
+    priv reading: bool
+    priv sealed: u64
+    priv matched: u64
+    /// Best first.
+    priv top: Vec<bff.match.Hit>
+    priv store: std.sync.Shared<bff.store.Store>
+    priv search: std.sync.Shared<Search>
+}
+
+pub fn Answer.release(move a: Answer) {
+    let Answer { store, search, .. } = move a
+    release_store(move store)
+    std.sync.Shared.release<Search>(move search)
+}
+
+pub fn Answer.share(a: Answer) -> Answer {
+    Answer {
+        query_rev: a.query_rev
+        version: a.version
+        first: a.first
+        total: a.total
+        reading: a.reading
+        sealed: a.sealed
+        matched: a.matched
+        top: a.top.clone()
+        store: std.sync.Shared.share<bff.store.Store>(a.store)
+        search: std.sync.Shared.share<Search>(a.search)
+    }
+}
+
+priv fn release_store(move s: std.sync.Shared<bff.store.Store>) {
+    std.sync.Shared.release_with<bff.store.Store>(move s, { move s => s.release() })
+}
+
+pub struct Round {
+    priv id: u64
+    priv query_rev: u64
+    priv search: std.sync.Shared<Search>
+    priv store: std.sync.Shared<bff.store.Store>
+    priv snapshot: bff.store.Snapshot
+    /// Chunks `from..=snapshot.sealed`, the last one being the tail.
+    priv from: u64
+    /// The first record that counts. Those before it are header lines, or too old for `--tail`.
+    priv first: u64
+    /// How many blocks to scan, before the chunks.
+    priv blocks: u64
+    priv kept: std.sync.Mutex<Blocks>
+    /// The size of all blocks.
+    priv used: std.sync.Atomic<u64>
+    /// With --tail nothing is kept, since old records drop out.
+    priv keep_last: bool
+    /// How many blocks and chunks have been claimed.
+    priv next: std.sync.Atomic<u64>
+    /// Keys from here on are known not to be among the best.
+    priv limit: std.sync.Atomic<u64>
+    /// Matches in each sealed chunk from number `counted_from` on, or `UNKNOWN`, or 0 if they are in a block.
+    priv counted_from: u64
+    priv counts: Vec<std.sync.Atomic<u64>>
+}
+
+priv const UNKNOWN: u64 = std.u64.MAX
+
+priv fn release_round(move r: std.sync.Shared<Round>) {
+    std.sync.Shared.release_with<Round>(move r, { move r =>
+        let Round { search, store, kept, .. } = move r
+        std.sync.Mutex.into_inner(move kept).release()
+        std.sync.Shared.release<Search>(move search)
+        release_store(move store)
+    })
+}
+
+/// What to search for in any input.
+pub struct Ask { pub query: Vec<u8>, pub config: Config, pub text_rev: u64, pub options_rev: u64 }
+
+pub struct State {
+    priv store: std.sync.Shared<bff.store.Store>
+    /// The newest input, which `store` becomes once it has data.
+    priv wanted_input: u64
+    priv search: std.sync.Shared<Search>
+    priv query_rev: u64
+    priv ask: Ask
+    /// Records of `store` that never match, in rising order.
+    priv excluded: Vec<u64>
+    /// What the sealed chunks before `covered` hold for `query_rev`.
+    priv done: bff.match.Tally
+    priv covered: u64
+    priv round: Option<std.sync.Shared<Round>>
+    /// The round before, finished or not. Where it found nothing, a longer query won't either.
+    priv last: Option<std.sync.Shared<Round>>
+    /// A ranking of more matches that somebody waits for.
+    priv deep: Option<std.sync.Shared<Deep>>
+    /// The part of the round that is finished: how many chunks, and what they and the tail hold.
+    priv finished: u64
+    priv sealed_part: bff.match.Tally
+    priv tail_part: bff.match.Tally
+    priv answer: Answer
+    /// Answers over the whole input since it was complete, oldest first, for whoever erases what they typed.
+    priv recent: Vec<Recent>
+    priv closing: bool
+}
+
+priv struct Recent { priv query: Vec<u8>, priv answer: Answer }
+
+/// Each takes a few kilobytes.
+priv const MOST_RECENT: u64 = 32
+
+/// For when a query no longer means the same.
+pub fn State.forget_recent(mut s: State) {
+    let recent: Vec<Recent> = Vec.new_linear<Recent>()
+    std.mem.swap(mut s.recent, mut recent)
+    recent.drain_with({ move r =>
+        let Recent { answer, .. } = move r
+        answer.release()
+    })
+}
+
+/// Keeps the current answer, if it is the last word on its query.
+priv fn State.remember(mut s: State) {
+    if s.answer.reading { return }
+    for i in 0..s.recent.len_linear() { if s.recent[i].query == s.ask.query { return } }
+    if s.recent.len_linear() >= MOST_RECENT {
+        if move s.recent.try_remove(0) is .Some(oldest) {
+            let Recent { answer, .. } = move oldest
+            answer.release()
+        }
+    }
+    s.recent.push_linear(Recent { query: s.ask.query.clone(), answer: s.answer.share() })
+}
+
+/// Answers the current query from memory, if that is possible.
+pub fn Core.recall(c: Core, mut s: State) -> bool {
+    let version = std.sync.Shared.with<bff.store.Store, u64>(s.store, { store: bff.store.Store => store.snapshot().version })
+    for i in 0..s.recent.len_linear() {
+        if s.recent[i].query != s.ask.query || s.recent[i].answer.version != version { continue }
+        let answer = s.recent[i].answer.share()
+        answer.query_rev = s.query_rev
+        std.mem.replace(mut s.answer, move answer).release()
+        // Whoever still works on the query before must not publish it.
+        let _ = c.latest.fetch_add(1, .AcqRel)
+        return true
+    }
+    false
+}
+
+pub struct Core {
+    priv keep_last: u64
+    priv wake: Option<terminal.Waker>
+    priv state: std.sync.Mutex<State>
+    /// The id of the round to work on; anything else is cancelled.
+    priv latest: std.sync.Atomic<u64>
+    /// One for each worker, to sleep on.
+    priv bells: Vec<std.sync.Channel<()>>
+    /// The search threads, at most one for each bell.
+    priv crew: std.sync.Mutex<Vec<std.sys.Thread<()>>>
+    /// Rung with each new answer.
+    priv answered: std.sync.Channel<()>
+}
+
+pub fn Core.ring(c: Core, workers: u64) {
+    for i in 0..std.num.min(workers, c.bells.len_linear()) { let _ = c.bells[i].try_send(()) }
+}
+
+pub fn Core.announce(c: Core) needs { terminal.TermWakeSys } {
+    let _ = c.answered.try_send(())
+    if c.wake is .Some(waker) { let _ = waker.wake() }
+}
+
+priv fn drop_round(mut s: State) {
+    let round: Option<std.sync.Shared<Round>> = std.mem.replace(mut s.round, .None)
+    if round is .Some(_) { std.mem.swap(mut s.last, mut round) }
+    if move round is .Some(r) { release_round(move r) }
+}
+
+pub fn State.input_rev(s: State) -> u64 { std.sync.Shared.with<bff.store.Store, u64>(s.store, { store: bff.store.Store => store.input_rev }) }
+
+/// Drops all results, and makes the search again for the store.
+pub fn State.restart(mut s: State) {
+    let separator = std.sync.Shared.with<bff.store.Store, u8>(s.store, { store: bff.store.Store => store.separator })
+    let search = std.sync.Shared.new<Search>(Search.new(s.ask.query, s.ask.config, s.excluded, separator, s.ask.text_rev, s.ask.options_rev))
+    std.sync.Shared.release<Search>(std.mem.replace(mut s.search, move search))
+    s.done = bff.match.Tally.new(bff.match.KEPT)
+    s.covered = 0
+    drop_round(mut s)
+}
+
+/// For when chunk numbers get another meaning.
+priv fn drop_last(mut s: State) { if move std.mem.replace(mut s.last, .None) is .Some(r) { release_round(move r) } }
+
+/// What the round before says about chunks `from..sealed` for the current search, and the blocks it left.
+priv fn State.known(s: State, from: u64, sealed: u64) -> (Vec<std.sync.Atomic<u64>>, Blocks) {
+    let empty = Vec.filled(sealed - from, false)
+    let kept = Blocks.new()
+    if s.last is .Some(last) {
+        std.sync.Shared.with<Round, ()>(last, { last: Round =>
+            let narrows = std.sync.Shared.with<Search, bool>(s.search, { new: Search => std.sync.Shared.with<Search, bool>(last.search, { old: Search => new.narrows(old) }) })
+            if !narrows { return }
+            let blocks = last.kept.with { mut b: Blocks => b.pass_on() }
+            std.mem.swap(mut kept, mut blocks)
+            blocks.release()
+            for n in std.num.max(from, last.counted_from)..std.num.min(sealed, last.counted_from + last.counts.len()) { empty[n - from] = last.counts[n - last.counted_from].load(.Relaxed) == 0 }
+        })
+    }
+    kept.each({ b => for n in b.chunks { empty[n - from] = true } })
+    ([std.sync.Atomic.new<u64>(if is_empty { 0 } else { UNKNOWN }) for is_empty in empty], move kept)
+}
+
+/// Starts to scan what the answer lacks, unless a round for the current query is running.
+pub fn Core.advance(c: Core, mut s: State) {
+    if s.closing || s.round is .Some(_) { return }
+    let snapshot = std.sync.Shared.with<bff.store.Store, bff.store.Snapshot>(s.store, { store: bff.store.Store => store.snapshot() })
+    let input_rev = std.sync.Shared.with<bff.store.Store, u64>(s.store, { store: bff.store.Store => store.input_rev })
+    let answered_input = std.sync.Shared.with<bff.store.Store, u64>(s.answer.store, { store: bff.store.Store => store.input_rev })
+    if s.answer.query_rev == s.query_rev && s.answer.version == snapshot.version && answered_input == input_rev { return }
+    // With --tail old records drop out, so nothing can be kept.
+    if c.keep_last > 0 {
+        s.done = bff.match.Tally.new(bff.match.KEPT)
+        s.covered = 0
+    }
+    let id = c.latest.fetch_add(1, .AcqRel) + 1
+    s.finished = 0
+    s.sealed_part = bff.match.Tally.new(bff.match.KEPT)
+    s.tail_part = bff.match.Tally.new(bff.match.KEPT)
+    let total = snapshot.total
+    let sealed = snapshot.sealed
+    let first = if c.keep_last > 0 { std.num.max(s.ask.config.header_lines, total.saturating_sub(c.keep_last)) } else { s.ask.config.header_lines }
+    if c.keep_last > 0 { s.covered = std.sync.Shared.with<bff.store.Store, u64>(s.store, { store: bff.store.Store => std.num.min(store.find(first), sealed) }) }
+    // With --tail the older chunks are gone.
+    let counted_from = if c.keep_last > 0 { s.covered } else { 0 }
+    let (counts, kept) = s.known(counted_from, sealed)
+    let size: u64 = 0
+    kept.each({ b => size += b.size() })
+    // For more input the old answer covers what the blocks hold.
+    let blocks = if s.covered == 0 { kept.len() } else { 0 }
+    let round: Option<std.sync.Shared<Round>> = .Some(std.sync.Shared.new<Round>(Round {
+        id
+        query_rev: s.query_rev
+        search: std.sync.Shared.share<Search>(s.search)
+        store: std.sync.Shared.share<bff.store.Store>(s.store)
+        snapshot
+        from: s.covered
+        first
+        blocks
+        kept: std.sync.Mutex.new(move kept)
+        used: std.sync.Atomic.new<u64>(size)
+        keep_last: c.keep_last > 0
+        next: std.sync.Atomic.new<u64>(0)
+        limit: std.sync.Atomic.new<u64>(s.done.top.key_limit(0, std.u64.MAX))
+        counted_from
+        counts
+    }))
+    std.mem.swap(mut s.round, mut round)
+    if move round is .Some(old) { release_round(move old) }
+    c.ring(blocks + sealed + 1 - s.covered)
+}
+
+/// The running round, if it isn't the one with this id.
+pub fn Core.round_after(c: Core, id: u64) -> Option<std.sync.Shared<Round>> {
+    c.state.with { mut s: State =>
+        let .Some(r) = s.round else { return .None }
+        if std.sync.Shared.with<Round, u64>(r, { r: Round => r.id }) == id { return .None }
+        .Some(std.sync.Shared.share<Round>(r))
+    }
+}
+
+priv struct Part { priv chunks: u64, priv sealed: bff.match.Tally, priv tail: bff.match.Tally }
+
+priv fn Round.lower_limit(r: Round, limit: u64) {
+    let seen = r.limit.load(.Relaxed)
+    while limit < seen {
+        let (now, done) = r.limit.compare_exchange(seen, limit, .Relaxed, .Relaxed)
+        if done { return }
+        seen = now
+    }
+}
+
+/// Scans a block, and replaces it by a smaller one if that is worth it.
+priv fn Round.scan_block(r: Round, n: u64, search: Search, separator: u8, mut desk: Desk, mut tally: bff.match.Tally) {
+    let .Some(block) = r.kept.with { mut b: Blocks => b.share(n) } else { return }
+    std.sync.Shared.with<Block, ()>(block, { b: Block =>
+        desk.scratch.kept.start(b.numbers.len() / 4 * 3)
+        search.scan_block(b, separator, mut desk.scratch, r.limit.load(.Relaxed), mut tally)
+        if !desk.scratch.kept.is_on { return }
+        if desk.scratch.kept.lines.len() > 0 && desk.gatherer.is_full(b.numbers[desk.scratch.kept.lines[0]]) { desk.gatherer.finish(r.kept, separator) }
+        desk.gatherer.add_block(desk.scratch.kept, n, b, separator)
+    })
+    std.sync.Shared.release<Block>(move block)
+}
+
+/// Puts the matches of a chunk that was just scanned into a block, if that is worth it.
+priv fn Round.keep(r: Round, n: u64, chunk: bff.store.Chunk, text: [u8], separator: u8, kept: bff.match.Kept, mut gatherer: Gatherer) {
+    let count = kept.lines.len()
+    if !kept.is_on || count == 0 { return }
+    // Lines have about the same length on average.
+    let size = chunk.end() / chunk.lines * count + 8 * count
+    if r.keep_last || r.used.load(.Relaxed) + size > MOST_KEPT { return }
+    let _ = r.used.fetch_add(size, .Relaxed)
+    if gatherer.is_full(kept.lines[0]) { gatherer.finish(r.kept, separator) }
+    gatherer.add_chunk(kept, n, text, chunk.end(), chunk.first, separator)
+}
+
+/// Scans sealed chunk `n`, or the tail, as the search shows it. The matches go into blocks of `keeper`.
+priv fn scan_chunk(store: bff.store.Store, sealed: u64, n: u64, search: Search, first: u64, end: u64, mut desk: Desk, limit: u64, keeper: Option<view Round>, mut tally: bff.match.Tally) {
+    if search.renders() && n < sealed {
+        if move store.rendered_chunk(n, search.text_rev) is .Some(chunk) {
+            std.sync.Shared.with<bff.store.Chunk, ()>(chunk, { c: bff.store.Chunk => scan_shown(c, n, search, store.separator, first, end, mut desk, limit, keeper, mut tally) })
+            std.sync.Shared.release<bff.store.Chunk>(move chunk)
+            return
+        }
+    }
+    let .Some(chunk) = move store.chunk(n) else { return }
+    std.sync.Shared.with<bff.store.Chunk, ()>(chunk, { c: bff.store.Chunk =>
+        if !search.renders() {
+            scan_shown(c, n, search, store.separator, first, end, mut desk, limit, keeper, mut tally)
+            return
+        }
+        let rendered = search.render(c, store.separator, mut desk.buffer)
+        scan_shown(rendered, n, search, store.separator, first, end, mut desk, limit, keeper, mut tally)
+        // The tail changes too often to be worth keeping.
+        if n >= sealed { return }
+        let packed: Option<bff.store.Chunk> = if store.packs(n) { rendered.packed(mut desk.packer) } else { .None }
+        let handle = std.sync.Shared.new<bff.store.Chunk>(packed ?? rendered)
+        store.keep_rendered(n, search.text_rev, handle)
+        std.sync.Shared.release<bff.store.Chunk>(move handle)
+    })
+    std.sync.Shared.release<bff.store.Chunk>(move chunk)
+}
+
+/// Scans a chunk whose text is what the search shows.
+priv fn scan_shown(chunk: bff.store.Chunk, n: u64, search: Search, separator: u8, first: u64, end: u64, mut desk: Desk, limit: u64, keeper: Option<view Round>, mut tally: bff.match.Tally) {
+    let text = chunk.text_in(mut desk.buffer)
+    desk.scratch.kept.start(if keeper is .Some(_) { chunk.lines / 3 } else { 0 })
+    search.scan(chunk, text, separator, first, end, mut desk.scratch, limit, mut tally)
+    if keeper is .Some(r) { r.keep(n, chunk, text, separator, desk.scratch.kept, mut desk.gatherer) }
+}
+
+pub fn Core.scan(c: Core, r: Round, mut desk: Desk) -> Part {
+    desk.scratch.reset()
+    let part = Part { chunks: 0, sealed: bff.match.Tally.new(bff.match.KEPT), tail: bff.match.Tally.new(bff.match.KEPT) }
+    let sealed = r.snapshot.sealed
+    std.sync.Shared.with<bff.store.Store, ()>(r.store, { store: bff.store.Store =>
+        std.sync.Shared.with<Search, ()>(r.search, { search: Search =>
+            while c.latest.load(.Relaxed) == r.id {
+                let claimed = r.next.fetch_add(1, .Relaxed)
+                if claimed > r.blocks + sealed - r.from { break }
+                part.chunks += 1
+                if claimed < r.blocks {
+                    r.scan_block(claimed, search, store.separator, mut desk, mut part.sealed)
+                    r.lower_limit(part.sealed.top.key_limit(0, std.u64.MAX))
+                    continue
+                }
+                claimed -= r.blocks
+                // Where the best ones are likely to come from first.
+                let n = if search.tac { sealed - claimed } else { r.from + claimed }
+                let limit = r.limit.load(.Relaxed)
+                if n == sealed {
+                    scan_chunk(store, sealed, n, search, r.first, r.snapshot.total, mut desk, limit, .None, mut part.tail)
+                    continue
+                }
+                if r.counts[n - r.counted_from].load(.Relaxed) == 0 { continue }
+                let before = part.sealed.matched
+                scan_chunk(store, sealed, n, search, r.first, r.snapshot.total, mut desk, limit, .Some(r), mut part.sealed)
+                r.counts[n - r.counted_from].store(part.sealed.matched - before, .Relaxed)
+                r.lower_limit(part.sealed.top.key_limit(0, std.u64.MAX))
+            }
+            desk.gatherer.finish(r.kept, store.separator)
+        })
+    })
+    part
+}
+
+/// For `--tail`: gives the answer its own hold on the chunks it needs, and drops older ones from the store. So the
+/// store stays small however long somebody looks at an old answer.
+priv fn Core.settle(c: Core, r: Round) -> std.sync.Shared<bff.store.Store> {
+    std.sync.Shared.with<bff.store.Store, std.sync.Shared<bff.store.Store>>(r.store, { store: bff.store.Store =>
+        let window = store.window(r.first, r.snapshot.sealed)
+        store.forget(r.first)
+        std.sync.Shared.new<bff.store.Store>(move window)
+    })
+}
+
+/// Drops what `--tail` no longer wants from a store that nobody searches yet.
+pub fn Core.forget_old(c: Core, store: bff.store.Store) { if c.keep_last > 0 { store.forget(store.snapshot().total.saturating_sub(c.keep_last)) } }
+
+/// Adds a worker's part to the round. The last one publishes the answer; that is when this returns true.
+pub fn Core.add(c: Core, r: Round, part: Part) -> bool {
+    c.state.with { mut s: State =>
+        if c.latest.load(.Acquire) != r.id { return false }
+        s.finished += part.chunks
+        s.sealed_part.merge(part.sealed)
+        s.tail_part.merge(part.tail)
+        if s.finished <= r.blocks + r.snapshot.sealed - r.from { return false }
+        s.done.merge(s.sealed_part)
+        s.covered = r.snapshot.sealed
+        s.tail_part.merge(s.done)
+        let old = std.mem.replace(mut s.answer, Answer {
+            query_rev: r.query_rev
+            version: r.snapshot.version
+            first: r.first
+            total: r.snapshot.total.saturating_sub(r.first)
+            reading: r.snapshot.reading
+            sealed: r.snapshot.sealed
+            matched: s.tail_part.matched
+            top: s.tail_part.top.sorted()
+            store: if c.keep_last > 0 { c.settle(r) } else { std.sync.Shared.share<bff.store.Store>(r.store) }
+            search: std.sync.Shared.share<Search>(r.search)
+        })
+        old.release()
+        if c.keep_last == 0 { s.remember() }
+        drop_round(mut s)
+        c.advance(mut s)
+        true
+    }
+}
+
+/// The life of a search thread: work on each new round, sleep when there is none.
+pub fn Core.work(c: Core, worker: u64) needs { terminal.TermWakeSys } {
+    let seen: u64 = 0
+    let desk = Desk.new()
+    loop {
+        if move c.next_deep() is .Some(deep) {
+            std.sync.Shared.with<Deep, ()>(deep, { deep: Deep => deep.work(mut desk) })
+            std.sync.Shared.release_with<Deep>(move deep, { move deep => deep.release() })
+            continue
+        }
+        if move c.round_after(seen) is .Some(round) {
+            let done = std.sync.Shared.with<Round, bool>(round, { r: Round =>
+                seen = r.id
+                let part = c.scan(r, mut desk)
+                part.chunks > 0 && c.add(r, part)
+            })
+            release_round(move round)
+            if done { c.announce() }
+            continue
+        }
+        if c.pack_one(mut desk.packer) { continue }
+        if !((try c.bells[worker].recv()) is .Ok(_)) { return }
+    }
+}
+
+/// Tells the engine that `store` has changed. False if nobody wants that input any more.
+pub fn Core.input_changed(c: Core, store: std.sync.Shared<bff.store.Store>) -> bool {
+    let rev = std.sync.Shared.with<bff.store.Store, u64>(store, { store: bff.store.Store => store.input_rev })
+    c.state.with { mut s: State =>
+        if s.closing || rev < s.wanted_input { return false }
+        if std.sync.Shared.with<bff.store.Store, u64>(s.store, { store: bff.store.Store => store.input_rev }) < rev {
+            let news = std.sync.Shared.with<bff.store.Store, bff.store.Snapshot>(store, { store: bff.store.Store => store.snapshot() })
+            if news.total == 0 && news.reading { return true }
+            release_store(std.mem.replace(mut s.store, std.sync.Shared.share<bff.store.Store>(store)))
+            // Those were numbers in the old input.
+            s.excluded = []
+            s.forget_recent()
+            s.restart()
+            drop_last(mut s)
+        }
+        c.advance(mut s)
+        true
+    }
+}
+
+pub fn Answer.input_rev(a: Answer) -> u64 { std.sync.Shared.with<bff.store.Store, u64>(a.store, { x: bff.store.Store => x.input_rev }) }
+
+/// Packs a chunk of the current input, if one is waiting.
+priv fn Core.pack_one(c: Core, mut packer: bff.store.Packer) -> bool {
+    let store = c.state.with { mut s: State => std.sync.Shared.share<bff.store.Store>(s.store) }
+    let done = std.sync.Shared.with<bff.store.Store, bool>(store, { store: bff.store.Store => store.pack_one(mut packer) })
+    release_store(move store)
+    done
+}

@@ -1,0 +1,68 @@
+/// Random input, options and queries for the tests.
+namespace bff.engine
+
+pub struct Random { priv state: u64 }
+
+@overflow(wrap)
+pub fn Random.below(mut r: Random, n: u64) -> u64 {
+    r.state = r.state * 6364136223846793005 + 1442695040888963407
+    (r.state >> 33) % n
+}
+
+pub fn Random.pick(mut r: Random, from: [str]) -> str { from[r.below(from.len())].clone() }
+
+priv fn alphabet(n: u64) -> Vec<str> {
+    match n {
+        0 => ["a", "b", "c", "A", "B", "0", "1", "/", "_", "-", ".", " ", ",", ":"],
+        1 => ["src", "/", "lib", ".", "_", "main", "App", "test", "-", "\\", "2", "go", "js"],
+        2 => ["a", "á", "À", "e", "é", "É", "ö", "Ø", "n", "ñ", "K", "\u{212a}", "\u{301}", "/", " "],
+        3 => ["가", "각", "漢", "字", "Б", "б", "Σ", "σ", "ς", "x", "X", "/", "\u{3000}", "1", "ǅ", "ǆ"],
+        6 => ["ф", "а", "й", "Й", "и\u{306}", "л", "ё", "е", "/", " ", "x", "ά", "α", "Σ"],
+        4 => ["a", "a", "a", "a", "a", "b", "A"],
+        _ => ["a", " ", "\t", "\u{a0}", "b", "\r", "\u{2028}", "_", "\u{fffd}", "ʟ", "l", "²", "2"],
+    }
+}
+
+priv fn random_config(mut r: Random) -> Config {
+    let criteria: Vec<bff.match.Criterion> = match r.below(8) {
+        0 => [.Score],
+        1 => [.Score, .Pathname, .Length],
+        2 => [.Score, .Begin],
+        3 => [.Score, .End, .Length],
+        4 => [.Score, .Chunk],
+        5 => [.Score, .Length, .Begin, .Chunk],
+        _ => [.Score, .Length],
+    }
+    let nth: Vec<bff.fields.Range> = match r.below(8) {
+        0 => [bff.fields.Range { first: 2, last: 2 }],
+        1 => [bff.fields.Range { first: 2, last: -1 }, bff.fields.Range { first: 1, last: 1 }],
+        2 => [bff.fields.Range { first: -2, last: -1 }],
+        _ => [],
+    }
+    Config {
+        query: bff.query.Options {
+            extended: r.below(6) != 0
+            exact: r.below(6) == 0
+            case: if r.below(4) == 0 { .Ignore } else if r.below(4) == 0 { .Respect } else { .Smart }
+            normalize: r.below(6) != 0
+        }
+        scheme: if r.below(3) == 0 { .Path } else if r.below(4) == 0 { .History } else { .Default }
+        criteria, nth
+        greedy: r.below(12) == 0
+        delimiter: if r.below(2) == 0 { bff.fields.Delimiter.parse(b"/") } else { .Blank }
+        sort: r.below(8) != 0
+        tac: r.below(4) == 0
+        read0: r.below(8) == 0
+    }
+}
+
+priv fn random_query(mut r: Random, letters: [str]) -> str {
+    let query = ""
+    for n in 0..1 + r.below(3) {
+        if n > 0 { query.push(if r.below(4) == 0 { " | " } else { " " }) }
+        query.push(r.pick(["", "", "", "", "'", "^", "!", "!^", "!'"]))
+        for _ in 0..1 + r.below(if r.below(8) == 0 { 40 } else { 4 }) { query.push(r.pick(letters)) }
+        query.push(r.pick(["", "", "", "", "$", "'"]))
+    }
+    query
+}

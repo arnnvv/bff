@@ -1,0 +1,153 @@
+/// Mostly fzf's own cases (src/options_test.go), checked through whole command lines.
+namespace bff.cli
+
+priv fn bytes(words: [str]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    for word in words { out.push(std.bytes.Bytes.from_vec(std.bytes.of_str(word))) }
+    out
+}
+
+priv fn options(words: [str]) -> Options fails { Usage } { parse(bytes(words))? }
+
+priv fn refusal(words: [str]) -> str {
+    try {
+        let _ = options(words)?
+        "accepted"
+    } catch { Usage { message } => message }
+}
+
+priv fn bound(o: Options, key: str) -> Vec<Action> fails { Usage } {
+    let triggers = parse_triggers(key, "key")?
+    if o.actions_for(triggers[0].trigger) is .Some(actions) { return actions.to_owned() }
+    []
+}
+
+priv fn names(list: str) -> str fails { Usage } {
+    let found = parse_triggers(list, "keys")?.map({ e => e.name.clone() })
+    std.text.join(found, "|")
+}
+
+test "keys and their synonyms" {
+    assert parse_triggers("ctrl-z,alt-z,f2,@,Alt-a,!,ctrl-G,J,g,ctrl-alt-a,ALT-enter,alt-SPACE", "keys")?.len() == 12
+    for (a, b) in [("enter", "Return"), ("btab", "shift-tab"), ("tab", "Ctrl-I"), ("PgUp", "page-up"), ("Alt-BS", "Alt-BSpace"), ("ctrl-alt-m", "ALT-enter"), ("bs", "backspace")] {
+        assert parse_triggers(a, "keys")?[0].trigger == parse_triggers(b, "keys")?[0].trigger
+    }
+    assert options(["--expect=Tab,Ctrl-I,return,Enter"])?.expect.map({ e => e.name.clone() }) == ["Ctrl-I", "Enter"]
+}
+
+test "commas as keys" {
+    assert names(",")? == ","
+    assert names(",,,")? == ","
+    assert parse_triggers(",,a,b", "keys")?.len() == 3
+    assert parse_triggers("a,b,,", "keys")?.len() == 3
+    assert parse_triggers("a,,,b,c", "keys")?.len() == 4
+    assert names(",ALT-,,")? == "ALT-,"
+}
+
+test "every(N)" {
+    assert parse_triggers("every(2),every(0.5)", "keys")?.len() == 2
+    assert parse_triggers("every(0.001)", "keys")?[0].trigger == parse_triggers("every(0.01)", "keys")?[0].trigger
+    for wrong in ["every(0)", "every(-1)", "every(abc)", "every()", "every(2147484)"] { assert refusal(["--bind", "$wrong:up"]) != "accepted" }
+}
+
+test "bindings with every kind of delimiter" {
+    let o = options(["--bind", "ctrl-a:kill-line,ctrl-b:toggle-sort+up+down,c:page-up,alt-z:page-down",
+        "--bind", "f1:execute(ls {+})+abort+execute(echo \n{+})+select-all,f2:execute/echo {}, {}, {}/,f3:execute[echo '({})'],f4:execute;less {};",
+        "--bind", "alt-b:execute;echo (,),[,],/,:,@,%,{};,x:Execute(foo+bar),X:execute/bar+baz/,f1:+first,f1:+top,,:abort,::accept,+:execute:++\nfoobar,Y:execute(baz)+up"])?
+    assert bound(o, "ctrl-a")? == [.KillLine]
+    assert bound(o, "ctrl-b")? == [.ToggleSort, .Up, .Down]
+    assert bound(o, ",")? == [.Abort]
+    assert bound(o, ":")? == [.Accept]
+    assert bound(o, "f1")? == [.Execute("ls {+}"), .Abort, .Execute("echo \n{+}"), .SelectAll, .First, .First]
+    assert bound(o, "f2")? == [.Execute("echo {}, {}, {}")]
+    assert bound(o, "f3")? == [.Execute("echo '({})'")]
+    assert bound(o, "f4")? == [.Execute("less {}")]
+    assert bound(o, "alt-b")? == [.Execute("echo (,),[,],/,:,@,%,{}")]
+    assert bound(o, "x")? == [.Execute("foo+bar")]
+    assert bound(o, "+")? == [.Execute("++\nfoobar,Y:execute(baz)+up")]
+    for sign in ["~", "!", "@", "#", "$$", "%", "^", "&", "*", "|", ";", "/"] {
+        assert bound(options(["--bind", "1:execute${sign}foobar$sign"])?, "1")? == [.Execute("foobar")]
+    }
+}
+
+test "a list of actions" {
+    let actions = parse_actions("up+execute(ls+x)+change-query:a+b", .Rounded)?
+    assert actions == [.Up, .Execute("ls+x"), .ChangeField { field: .Query, value: "a+b" }]
+    assert (try parse_actions("up+foo", .Rounded)) is .Err(_)
+}
+
+test "ctrl-n and ctrl-p go through the history if there is one" {
+    let o = options([])?
+    assert bound(o, "ctrl-n")? == [.DownMatch]
+    assert bound(o, "ctrl-p")? == [.UpMatch]
+    assert bound(options(["--bind=ctrl-n:accept"])?, "ctrl-n")? == [.Accept]
+    provide { std.sys.MemFs } {
+        let o = Options {}
+        apply(mut o, bytes(["--history=h", "--bind=ctrl-n:accept"]))?
+        let o = finish(move o)?
+        assert bound(o, "ctrl-n")? == [.Accept]
+        assert bound(o, "ctrl-p")? == [.PreviousHistory]
+    }
+}
+
+test "preview windows add up" {
+    let o = options(["--preview", "cat {}", "--preview-window=left:15,hidden,wrap:+{1}-/2"])?
+    assert o.preview.command == "cat {}"
+    let w = o.preview.window.clone()
+    assert w.hidden && w.wrap && w.edge == .Left && w.scroll == "+{1}-/2" && w.size == Size { value: 15.0, percent: false }
+    let w = options(["--preview-window=up,15,wrap,hidden,+{1}+3-1-2/2", "--preview-window=down", "--preview-window=cycle"])?.preview.window.clone()
+    assert w.hidden && w.wrap && w.cycle && w.edge == .Down && w.scroll == "+{1}+3-1-2/2" && w.size.value == 15.0
+    let w = options(["--preview-window=up,wrap-word", "--preview-window=default:70%"])?.preview.window.clone()
+    assert !w.wrap && w.edge == .Right && w.size == Size { value: 70.0, percent: true }
+    let w = options(["--preview-window=wrap-word,wrap"])?.preview.window.clone()
+    assert w.wrap && !w.wrap_word
+}
+
+test "the second preview has its own options" {
+    let o = options(["--preview", "cat {}", "--preview-window=left,40%,<30(up)", "--preview2=echo {}", "--preview2-window", "30%,follow,cycle,wrap-word,hidden,~2,+12",
+        "--preview2-border=double", "--preview2-label=Second", "--preview2-label-pos=-3:bottom", "--preview2-wrap-sign=>>"])?
+    assert o.preview.window.alternative is .Some(other) && other.view().threshold == 30 && other.view().window.edge == .Up
+    let p = o.preview2.window.clone()
+    assert p.size.value == 30.0 && p.border == .Double && p.wrap_word && p.hidden && p.cycle && p.follow && p.header_lines == 2 && p.scroll == "+12"
+    assert o.preview2.label.text == "Second" && o.preview2.label.column == -3 && o.preview2.label.bottom
+    assert o.preview2.wrap_sign == .Some(">>") && o.preview.wrap_sign is .None
+    assert refusal(["--preview2-window=up"]) != "accepted"
+}
+
+test "colors" {
+    let theme = options(["--color=dark,fg:231,bg:232", "--color=hl-bg+:#ff0000 hl:3:bold"])?.theme.clone()
+    assert theme.get(.Fg).color == .Index(231) && theme.get(.Bg).color == .Index(232)
+    assert theme.get(.CurrentMatchBg).color == .Rgb { red: 255, green: 0, blue: 0 }
+    assert theme.get(.Match) == Style { color: .Index(3), attributes: ATTR_BOLD }
+    let theme = options(["--color=fg:231,dark   bg:232"])?.theme.clone()
+    assert theme.get(.Fg).color != .Index(231) && theme.get(.Bg).color == .Index(232)
+}
+
+test "signs" {
+    for good in ["> ", "아", "😀"] { assert refusal(["--pointer", good.clone()]) == "accepted" }
+    assert refusal(["--pointer", ">>>"]) != "accepted"
+    assert refusal(["--scrollbar", "|#界"]) != "accepted"
+}
+
+test "--expect adds up and options undo each other" {
+    assert options(["--expect=a", "--expect", "b", "--expect=c"])?.expect.len() == 3
+    let o = options(["-m3", "--multi", "--tac", "--no-tac", "-qa", "--query=b"])?
+    assert o.multi == UNLIMITED && !o.tac && o.initial_query == std.bytes.of_str("b")
+}
+
+test "words of FZF_DEFAULT_OPTS" {
+    for (text, words) in [
+        ("--exact # comment\n--tac", "--exact|--tac"), ("a#b '#x' \\#y", "a#b|#x|#y"), ("'a b' \"c \\\" d\" e\\ f", "a b|c \" d|e f"), ("''", ""), ("", ""),
+        ("`a b` c", "`a b`|c"), ("a; b", "a"), ("\"a\\nb\" c\\td", "a\nb|c\td"), ("a ''#x\nb", "a|b"), ("'\\'", "\\"),
+    ] {
+        let found = split_words(text)?.map({ w => std.text.from_utf8_lossy(w) })
+        assert std.text.join(found, "|") == words
+    }
+    for wrong in ["(a)", "'a", "\"a", "\\"] { assert (try split_words(wrong)) is .Err(_) }
+}
+
+test "options that do nothing or are refused are in --compat" {
+    let text = compat_text()
+    for word in ["--tmux", "--listen", "--fish", "--bench"] { assert text.contains(word) }
+    assert refusal(["--listen=1"]).contains("not supported yet")
+}

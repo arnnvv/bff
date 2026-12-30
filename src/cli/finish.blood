@@ -1,0 +1,91 @@
+/// What can only be checked or worked out when all options are known.
+namespace bff.cli
+
+priv fn check_borders(o: Options) fails { Usage } {
+    for border in [o.border, o.list_border, o.input_border, o.preview.window.border, o.preview2.window.border] {
+        if border == .Inline { fail bad("inline border is only supported for --header-border, --header-lines-border, and --footer-border") }
+    }
+    if o.header_border == .Inline && !(o.header_lines_border is .Inline | .Unset | .None) {
+        fail bad("--header-border=inline requires --header-lines-border to be inline or unset")
+    }
+}
+
+priv fn check_height(o: Options) fails { Usage } {
+    let .Some(height) = o.height else { return }
+    if !height.adaptive || o.popup_after_height { return }
+    if o.margin.top.percent || o.margin.bottom.percent { fail bad("adaptive height is not compatible with top/bottom percent margin") }
+    if o.padding.top.percent || o.padding.bottom.percent { fail bad("adaptive height is not compatible with top/bottom percent padding") }
+}
+
+/// Whether the info line has a line of its own below or above the prompt.
+priv fn has_separator_line(o: Options) -> bool {
+    if o.no_input || o.info == .Inline { return false }
+    if !(o.info is .Hidden | .InlineRight) { return true }
+    let faces_list = match o.input_border {
+        .None | .Phantom | .Left | .Right | .Vertical => false,
+        .Top => o.layout != .Reverse,
+        .Bottom => o.layout == .Reverse,
+        _ => true,
+    }
+    if o.separator is .Some(separator) { !separator.is_empty() } else { !faces_list }
+}
+
+priv fn fixed_lines(size: Size) -> u64 { if size.percent { 0 } else { size.value.to_u64() } }
+
+/// The lines needed around the list, for `--min-height=N+`.
+priv fn surrounding_lines(o: Options) -> u64 {
+    let lines = o.border.lines() + o.list_border.lines()
+    if !o.no_input {
+        lines += 1 + o.input_border.lines()
+        if has_separator_line(o) { lines += 1 }
+    }
+    if !o.header.is_empty() { lines += o.header_border.lines() + o.header.len() }
+    if o.header_lines > 0 { lines += o.header_lines_border.lines() + o.header_lines }
+    let preview = o.preview.window
+    if !o.preview.command.is_empty() && preview.edge == .Up && preview.is_visible() {
+        lines += 10 + (if preview.border == .Line { 1 } else { preview.border.lines() })
+    }
+    for size in [o.margin.top, o.margin.bottom, o.padding.top, o.padding.bottom] { lines += fixed_lines(size) }
+    lines
+}
+
+/// False if the window, and the one for small screens, have no size.
+pub fn PreviewWindow.is_visible(w: PreviewWindow) -> bool {
+    w.size.value > 0.0 || (w.alternative is .Some(other) && other.view().window.size.value > 0.0)
+}
+
+priv fn or_border(border: Border, usual: Border) -> Border { if border == .Unset { usual } else { border } }
+
+/// The whole line as a field starts at its first word, but as the only field it is simply the line.
+priv fn drop_whole_line_nth(mut o: Options) {
+    let everything = bff.fields.Range { first: 1, last: -1 }
+    if (o.nth.len() == 1 || !o.query.extended) && o.nth.contains(everything) { o.nth = [] }
+}
+
+/// Checks the options against each other and fills in what was left open.
+priv fn finish(move o: Options) -> Options fails { Usage } {
+    check_signs(o)?
+    check_height(o)?
+    if o.theme.get(.Nth).color != .Unset {
+        fail bad("only ANSI attributes are allowed for 'nth' (regular, bold, underline, reverse, dim, italic, strikethrough)")
+    }
+    check_borders(o)?
+    if o.criteria.is_empty() { o.criteria = default_criteria(o.scheme ?? .Default) }
+    drop_whole_line_nth(mut o)
+
+    o.border = or_border(o.border, .None)
+    o.list_border = or_border(o.list_border, .None)
+    o.input_border = or_border(o.input_border, .None)
+    o.header_border = or_border(o.header_border, .None)
+    o.footer_border = or_border(o.footer_border, .Line)
+    if o.header_lines_border == .None { o.header_lines_border = .Phantom }
+    complete_signs(mut o)
+    o.binds = complete_binds(std.mem.take(mut o.binds), o.history is .Some(_))
+    o.shows_sort = o.binds.any { b => b.actions.contains(.ToggleSort) }
+
+    if o.height is .Some(height) {
+        if height.size.value == 0.0 { o.height = .None }
+        else if height.size.percent && o.min_height_grows { o.min_height += surrounding_lines(o) }
+    }
+    o
+}

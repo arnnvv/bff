@@ -1,0 +1,11 @@
+namespace bff.text
+
+test "the shortcuts for ASCII agree with the tables" {
+    for c in 0u32..128 {
+        assert ascii_class(c) == CLASSES[run_value(CLASS_RUNS, c).to_u64()]
+        assert !LATIN.any({ row => row.0 == c })
+        let i = LOWER_RUNS.partition_point { run => run.1 < c }
+        let (first, _, step, delta) = LOWER_RUNS[i]
+        assert lower(c) == if c < first || (c - first) % step != 0 { c } else { (c.to_i32() + delta).to_u32() }
+    }
+}

@@ -1,0 +1,121 @@
+/// Ranking more matches than an answer holds.
+namespace bff.engine
+
+/// The search of an answer once more, for its `limit` best matches. The workers and the thread that waits
+/// share the chunks.
+pub struct Deep {
+    priv search: std.sync.Shared<Search>
+    priv store: std.sync.Shared<bff.store.Store>
+    priv first: u64
+    priv end: u64
+    /// Chunks `from..=sealed`, the last one being the tail.
+    priv from: u64
+    priv sealed: u64
+    priv limit: u64
+    priv next: std.sync.Atomic<u64>
+    priv found: std.sync.Mutex<Found>
+    priv done: std.sync.Channel<()>
+}
+
+/// Sorted lists of the scans that have ended, and how many chunks they cover.
+priv struct Found { priv chunks: u64, priv lists: Vec<Vec<bff.match.Hit>> }
+
+pub fn Deep.release(move d: Deep) {
+    let Deep { search, store, done, found, .. } = move d
+    let _ = std.sync.Mutex.into_inner(move found)
+    std.sync.Shared.release<Search>(move search)
+    release_store(move store)
+    std.sync.Channel.release<()>(move done)
+}
+
+pub fn Deep.work(d: Deep, mut desk: Desk) {
+    desk.scratch.reset()
+    let tally = bff.match.Tally.new(d.limit)
+    let chunks: u64 = 0
+    std.sync.Shared.with<bff.store.Store, ()>(d.store, { store: bff.store.Store =>
+        std.sync.Shared.with<Search, ()>(d.search, { search: Search =>
+            loop {
+                let n = d.next.fetch_add(1, .Relaxed)
+                if n > d.sealed { break }
+                chunks += 1
+                scan_chunk(store, d.sealed, n, search, d.first, d.end, mut desk, std.u64.MAX, .None, mut tally)
+            }
+        })
+    })
+    if chunks == 0 { return }
+    let list = tally.top.sorted()
+    let all = d.found.with { mut f: Found =>
+        f.lists.push(std.mem.take(mut list))
+        f.chunks += chunks
+        f.chunks > d.sealed - d.from
+    }
+    if all { let _ = d.done.try_send(()) }
+}
+
+/// The deep ranking that still has chunks to claim.
+pub fn Core.next_deep(c: Core) -> Option<std.sync.Shared<Deep>> {
+    c.state.with { mut s: State =>
+        let .Some(deep) = s.deep else { return .None }
+        if std.sync.Shared.with<Deep, bool>(deep, { d: Deep => d.next.load(.Relaxed) > d.sealed }) { return .None }
+        .Some(std.sync.Shared.share<Deep>(deep))
+    }
+}
+
+priv fn Core.set_deep(c: Core, move deep: Option<std.sync.Shared<Deep>>) {
+    let held = move deep
+    c.state.with { mut s: State => std.mem.swap(mut held, mut s.deep) }
+    if move held is .Some(old) { std.sync.Shared.release_with<Deep>(move old, { move d => d.release() }) }
+}
+
+/// The places of the `limit` best matches of an answer, in order. Takes part in the work.
+pub fn Core.rank_deep(c: Core, a: Answer, limit: u64) -> Vec<u64> {
+    let from = std.sync.Shared.with<bff.store.Store, u64>(a.store, { store: bff.store.Store => std.num.min(store.find(a.first), a.sealed) })
+    let deep = std.sync.Shared.new<Deep>(Deep {
+        search: std.sync.Shared.share<Search>(a.search)
+        store: std.sync.Shared.share<bff.store.Store>(a.store)
+        first: a.first
+        end: a.first + a.total
+        from
+        sealed: a.sealed
+        limit
+        next: std.sync.Atomic.new<u64>(from)
+        found: std.sync.Mutex.new(Found { chunks: 0, lists: [] })
+        done: std.sync.Channel.new<()>(1)
+    })
+    c.set_deep(.Some(std.sync.Shared.share<Deep>(deep)))
+    c.ring(a.sealed - from)
+    let lists = std.sync.Shared.with<Deep, Vec<Vec<bff.match.Hit>>>(deep, { d: Deep =>
+        d.work(mut Desk.new())
+        let _ = try d.done.recv()
+        d.found.with { mut f: Found => std.mem.take(mut f.lists) }
+    })
+    c.set_deep(.None)
+    std.sync.Shared.release_with<Deep>(move deep, { move d => d.release() })
+    while lists.len() > 1 {
+        let merged: Vec<Vec<bff.match.Hit>> = []
+        let i: u64 = 0
+        while i < lists.len() {
+            merged.push(if i + 1 < lists.len() { merge_sorted(lists[i], lists[i + 1]) } else { std.mem.take(mut lists[i]) })
+            i += 2
+        }
+        lists = merged
+    }
+    let n = if lists.is_empty() { 0 } else { std.num.min(lists[0].len(), limit) }
+    [lists[0][i].order for i in 0..n]
+}
+
+priv fn merge_sorted(a: [bff.match.Hit], b: [bff.match.Hit]) -> Vec<bff.match.Hit> {
+    let out: Vec<bff.match.Hit> = Vec.with_capacity(a.len() + b.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        if j == b.len() || i < a.len() && a[i] < b[j] {
+            out.push(a[i])
+            i += 1
+        } else {
+            out.push(b[j])
+            j += 1
+        }
+    }
+    out
+}

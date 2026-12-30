@@ -1,0 +1,289 @@
+/// Where things go on the screen: sizes, borders, labels and the preview window.
+namespace bff.cli
+
+/// Lines or columns, or a percentage of what is available.
+@derive(Copy, Eq, Show)
+pub struct Size { pub value: f64, pub percent: bool = false }
+
+@derive(Copy, Eq, Show)
+pub struct Margin { pub top: Size, pub right: Size, pub bottom: Size, pub left: Size }
+
+pub const NO_MARGIN: Margin = Margin { top: Size { value: 0.0 }, right: Size { value: 0.0 }, bottom: Size { value: 0.0 }, left: Size { value: 0.0 } }
+
+/// `--height`. A size of 0 is the whole screen, as if the option was not given.
+@derive(Copy, Eq, Show)
+pub struct Height {
+    pub size: Size
+    /// `~`: no taller than the input needs.
+    pub adaptive: bool = false
+    /// `-`: this much less than the terminal.
+    pub inverse: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Layout { Default, Reverse, ReverseList }
+
+@derive(Copy, Eq, Show)
+pub enum InfoStyle { Default, Right, Inline, InlineRight, Hidden }
+
+@derive(Copy, Eq, Show)
+pub enum Border {
+    /// Not given. After `finish` only `header_lines_border` can still be unset: those lines then
+    /// belong to the header.
+    Unset
+    None
+    /// A separate section without a visible border.
+    Phantom
+    /// One line, on the side that faces the list.
+    Line
+    /// Part of the list's own frame.
+    Inline
+    Rounded
+    Sharp
+    Bold
+    Block
+    ThinBlock
+    Double
+    Dashed
+    Horizontal
+    Vertical
+    Top
+    Bottom
+    Left
+    Right
+}
+
+pub struct Label {
+    pub text: str = ""
+    /// Columns from the left if positive, from the right if negative, centred if 0.
+    pub column: i64 = 0
+    pub bottom: bool = false
+}
+
+/// `Next` is beside the input section, on the side of the list.
+@derive(Copy, Eq, Show)
+pub enum Edge { Up, Down, Left, Right, Next }
+
+pub struct PreviewWindow {
+    pub edge: Edge = .Right
+    pub size: Size = .{ value: 50.0, percent: true }
+    /// `+SCROLL[OFFSETS][/DENOM]` as written; it may hold a field placeholder.
+    pub scroll: str = ""
+    pub hidden: bool = false
+    pub wrap: bool = false
+    pub wrap_word: bool = false
+    pub cycle: bool = false
+    pub follow: bool = false
+    pub info: bool = true
+    pub border: Border = .Rounded
+    /// The first lines of the preview that never scroll away.
+    pub header_lines: u64 = 0
+    /// Used instead when the space is smaller than the threshold.
+    pub alternative: Option<Box<Alternative>> = .None
+}
+
+pub struct Alternative { pub threshold: u64, pub window: PreviewWindow }
+
+pub struct Preview {
+    /// Empty for none.
+    pub command: str = ""
+    pub window: PreviewWindow = .{}
+    pub label: Label = .{}
+    pub wrap_sign: Option<str> = .None
+}
+
+/// `--tmux`. Parsed, but bff always runs in the current window.
+@derive(Copy, Eq, Show)
+pub enum PopupPlace { Center, Up, Down, Left, Right }
+
+@derive(Copy, Eq, Show)
+pub struct Popup { pub place: PopupPlace, pub width: Size, pub height: Size, pub native_border: bool = false }
+
+priv fn bad(message: str) -> Usage { Usage { message: message.clone() } }
+
+/// A whole number, as Go reads it.
+priv fn integer(text: str) -> i64 fails { Usage } {
+    if bff.fields.parse_int(text) is .Some(n) { n } else { fail Usage { message: "not a valid integer: $text" } }
+}
+
+/// More lines or columns than any terminal has, but few enough to add up.
+pub const MOST_CELLS: i64 = 1_000_000_000
+
+/// `max` limits a percentage; `label` names the value in error messages.
+priv fn parse_size(text: str, max: u64, label: str) -> Size fails { Usage } {
+    if text.ends_with("%") {
+        let digits: view str = text[..text.len() - 1]
+        let value = std.num.parse_f64(digits) catch {
+            std.Malformed { .. } => fail Usage { message: "not a valid number: $digits" },
+        }
+        if value < 0.0 { fail Usage { message: "$label must be non-negative" } }
+        if value > max.to_f64() { fail Usage { message: "$label too large (max: $max%)" } }
+        return Size { value, percent: true }
+    }
+    if text.contains(".") { fail Usage { message: "$label (without %) must be a non-negative integer" } }
+    let value = integer(text)?
+    if value < 0 { fail Usage { message: "$label must be non-negative" } }
+    Size { value: std.num.min(value, MOST_CELLS).to_f64() }
+}
+
+pub fn Height.parse(text: str) -> Height fails { Usage } {
+    let rest: view str = text
+    let adaptive = rest.starts_with("~")
+    if adaptive { rest = rest[1..] }
+    let inverse = rest.starts_with("-")
+    if inverse { rest = rest[1..] }
+    Height { size: parse_size(rest, 100, "height")?, adaptive, inverse }
+}
+
+/// `name` is `margin` or `padding`.
+pub fn Margin.parse(text: str, name: str) -> Margin fails { Usage } {
+    let sizes: Vec<Size> = []
+    let parts = text.split(",")
+    if parts.len() > 4 { fail Usage { message: "invalid $name: $text" } }
+    for part in parts { sizes.push(parse_size(part, 49, name)?) }
+    let top = sizes[0]
+    let right = if sizes.len() > 1 { sizes[1] } else { top }
+    let bottom = if sizes.len() > 2 { sizes[2] } else { top }
+    let left = if sizes.len() > 3 { sizes[3] } else { right }
+    Margin { top, right, bottom, left }
+}
+
+pub fn Layout.parse(text: str) -> Layout fails { Usage } {
+    match text {
+        "default" => .Default,
+        "reverse" => .Reverse,
+        "reverse-list" => .ReverseList,
+        _ => fail bad("invalid layout (expected: default / reverse / reverse-list)"),
+    }
+}
+
+/// The style, and the text to show before the counts.
+priv fn parse_info(text: str) -> (InfoStyle, str) fails { Usage } {
+    match text {
+        "default" => return (.Default, ""),
+        "right" => return (.Right, ""),
+        "inline" => return (.Inline, INLINE_PREFIX),
+        "inline-right" => return (.InlineRight, ""),
+        "hidden" => return (.Hidden, ""),
+        _ => {},
+    }
+    if text.starts_with("inline:") { return (.Inline, text[7..].clone().replace("\n", " ")) }
+    if text.starts_with("inline-right:") { return (.InlineRight, text[13..].clone().replace("\n", " ")) }
+    fail bad("invalid info style (expected: default|right|hidden|inline[-right][:PREFIX])")
+}
+
+priv const INLINE_PREFIX: str = " < "
+
+pub fn Border.parse(text: str) -> Border fails { Usage } {
+    match text {
+        "line" => .Line,
+        "inline" => .Inline,
+        "rounded" => .Rounded,
+        "sharp" => .Sharp,
+        "bold" => .Bold,
+        "block" => .Block,
+        "thinblock" => .ThinBlock,
+        "double" => .Double,
+        "dashed" => .Dashed,
+        "horizontal" => .Horizontal,
+        "vertical" => .Vertical,
+        "top" => .Top,
+        "bottom" => .Bottom,
+        "left" => .Left,
+        "right" => .Right,
+        "none" => .None,
+        _ => fail bad("invalid border style (expected: rounded|sharp|bold|block|thinblock|double|dashed|horizontal|vertical|top|bottom|left|right|line|inline|none)"),
+    }
+}
+
+/// How many lines the frame takes from the height. A `Line` is counted by the section it
+/// belongs to, and an unset border as if it was drawn.
+pub fn Border.lines(border: Border) -> u64 {
+    match border {
+        .None | .Phantom | .Line | .Inline | .Left | .Right | .Vertical => 0,
+        .Top | .Bottom => 1,
+        _ => 2,
+    }
+}
+
+/// The parts of a text between any of the separators; a run of them counts as one.
+priv fn split_runs(text: str, separators: str) -> Vec<str> {
+    let out: Vec<str> = [""]
+    let was_separator = false
+    for c in text.chars() {
+        let is_separator = separators.contains(std.text.from_scalar(c))
+        if is_separator && !was_separator { out.push("") }
+        if !is_separator {
+            let last = out.len() - 1
+            out[last].push(std.text.from_scalar(c))
+        }
+        was_separator = is_separator
+    }
+    out
+}
+
+/// `--border-label-pos` and the like: a column, `center`, `top` or `bottom`. As in fzf, only the last
+/// number has to be valid.
+priv fn parse_label_position(mut label: Label, text: str) fails { Usage } {
+    label.column = 0
+    label.bottom = false
+    let invalid: Option<Usage> = .None
+    for word in split_runs(std.text.ascii_lower_str(text), ",:") {
+        match word {
+            "center" => label.column = 0,
+            "bottom" => label.bottom = true,
+            "top" => label.bottom = false,
+            _ => {
+                invalid = .None
+                label.column = try { integer(word)? } catch {
+                    e => {
+                        invalid = .Some(e)
+                        0
+                    },
+                }
+            },
+        }
+    }
+    if invalid is .Some(e) { fail e }
+}
+
+pub fn Popup.parse(text: str) -> Popup fails { Usage } {
+    let message = "invalid popup option: $text (expected: [center|top|bottom|left|right][,SIZE[%]][,SIZE[%]][,border-native])"
+    let words = split_runs(text, ",:")
+    if words.len() > 4 { fail bad(message) }
+    let native = (try words.index_of("border-native")).ok()
+    if native is .Some(i) { let _ = words.try_remove(i) }
+    let native_border = native is .Some(_)
+    let half = Size { value: 50.0, percent: true }
+    let whole = Size { value: 100.0, percent: true }
+    let popup = Popup { place: .Center, width: half, height: half, native_border }
+    let first = if words.is_empty() { "center" } else { words[0].clone() }
+    let named = true
+    match first {
+        "top" | "up" => popup = Popup { place: .Up, width: whole, ..popup },
+        "bottom" | "down" => popup = Popup { place: .Down, width: whole, ..popup },
+        "left" => popup = Popup { place: .Left, height: whole, ..popup },
+        "right" => popup = Popup { place: .Right, height: whole, ..popup },
+        "center" => {},
+        _ => named = false,
+    }
+    let sizes: Vec<Size> = []
+    let skip: u64 = if named { 1 } else { 0 }
+    for i in skip..words.len() {
+        // With three sizes fzf checks the first and uses none.
+        if i > skip && words.len() - skip > 2 { return popup }
+        sizes.push(parse_size(words[i], 100, "size") catch { Usage { .. } => fail bad(message) })
+    }
+    if sizes.len() == 2 { return Popup { width: sizes[0], height: sizes[1], ..popup } }
+    if sizes.len() == 1 {
+        match popup.place {
+            .Up | .Down => popup.height = sizes[0],
+            .Left | .Right => popup.width = sizes[0],
+            .Center => {
+                popup.width = sizes[0]
+                popup.height = sizes[0]
+            },
+        }
+    }
+    popup
+}

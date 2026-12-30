@@ -1,0 +1,113 @@
+/// The line editor of the prompt.
+namespace bff.ui
+
+/// Longer queries are cut, as pasting a book must not make searching slow.
+pub const MAX_QUERY: u64 = 1000
+
+/// Text and positions in characters.
+@derive(Eq, Show)
+pub struct Editor {
+    pub text: Vec<u32> = []
+    pub cursor: u64 = 0
+    /// What was deleted last.
+    pub killed: Vec<u32> = []
+}
+
+/// Where words begin and end.
+@derive(Copy, Eq, Show)
+pub enum Words {
+    /// Letters and digits.
+    Text
+    /// Also between a lower and an upper case letter.
+    Parts
+    /// Parts of a path, for `--filepath-word`.
+    Path
+    /// Anything between blanks.
+    Blank
+}
+
+/// A tab in a query could not be told from blanks.
+pub fn Editor.set(mut e: Editor, text: [u8]) {
+    let blank: u32 = ' '
+    e.text = [if c == '\t' { blank } else { c } for c in bff.text.decode(text)]
+    e.cursor = e.text.len()
+}
+
+/// Takes back an edit.
+pub fn Editor.restore(mut e: Editor, text: Vec<u32>) {
+    e.text = text.clone()
+    e.cursor = text.len()
+}
+
+pub fn Editor.bytes(e: Editor) -> Vec<u8> { std.bytes.of_str(bff.text.encode(e.text)) }
+
+/// What is before the cursor.
+pub fn Editor.before(e: Editor) -> [u32] from { e } { e.text.view_of()[0..e.cursor] }
+
+pub fn Editor.insert(mut e: Editor, text: [u32]) {
+    let rest = e.text.view_of()[e.cursor..].to_vec()
+    e.text.truncate(e.cursor)
+    for c in text { e.text.push(c) }
+    for c in rest { e.text.push(c) }
+    e.cursor += text.len
+}
+
+/// Deletes `from..to` and leaves the cursor there.
+priv fn Editor.remove(mut e: Editor, from: u64, to: u64) {
+    let rest = e.text.view_of()[to..].to_vec()
+    e.text.truncate(from)
+    for c in rest { e.text.push(c) }
+    e.cursor = from
+}
+
+pub fn Editor.kill(mut e: Editor, from: u64, to: u64) {
+    if from >= to { return }
+    e.killed = e.text.view_of()[from..to].to_vec()
+    e.remove(from, to)
+}
+
+pub fn Editor.delete_before(mut e: Editor) { if e.cursor > 0 { e.remove(e.cursor - 1, e.cursor) } }
+
+/// Whether there was a character to delete.
+pub fn Editor.delete_after(mut e: Editor) -> bool {
+    if e.cursor == e.text.len() { return false }
+    e.remove(e.cursor, e.cursor + 1)
+    true
+}
+
+pub fn Editor.limit(mut e: Editor) {
+    e.text.truncate(std.num.min(e.text.len(), MAX_QUERY))
+    e.cursor = std.num.min(e.cursor, e.text.len())
+}
+
+priv fn in_word(c: u32, words: Words) -> bool {
+    match words {
+        .Text | .Parts => bff.text.class_of(c) is .Lower | .Upper | .Letter | .Number,
+        .Path => c != '/',
+        .Blank => !bff.text.is_space(c),
+    }
+}
+
+priv fn is_hump(a: u32, b: u32, words: Words) -> bool { words is .Parts && a >= 'a' && a <= 'z' && b >= 'A' && b <= 'Z' }
+
+/// Where the word before the cursor starts.
+pub fn Editor.word_start(e: Editor, words: Words) -> u64 {
+    loop (at: u64 = e.cursor) {
+        if at < 2 { break 0 }
+        let a = e.text[at - 2]
+        let b = e.text[at - 1]
+        if is_hump(a, b, words) || (!in_word(a, words) && in_word(b, words)) { break at - 1 }
+        continue(at - 1)
+    }
+}
+
+/// Where the word after the cursor ends.
+pub fn Editor.word_end(e: Editor, words: Words) -> u64 {
+    loop (at: u64 = e.cursor) {
+        if at + 1 >= e.text.len() { break e.text.len() }
+        let a = e.text[at]
+        let b = e.text[at + 1]
+        if is_hump(a, b, words) || (in_word(a, words) && !in_word(b, words)) { break at + 1 }
+        continue(at + 1)
+    }
+}

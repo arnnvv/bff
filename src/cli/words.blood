@@ -1,0 +1,69 @@
+/// Splitting `FZF_DEFAULT_OPTS` into arguments the way fzf does, which is not quite how a shell does it.
+namespace bff.cli
+
+priv fn bad_words() -> Usage { Usage { message: "invalid command line string" } }
+
+/// Quotes group and a backslash escapes, also inside double quotes; `\n` is a newline and `\t` a tab.
+/// A word that starts with `#` comments out the rest of its line. An unquoted `;`, `&`, `|`, `<` or
+/// `>` ends the text.
+pub fn split_words(text: [u8]) -> Vec<std.bytes.Bytes> fails { Usage } {
+    let words: Vec<std.bytes.Bytes> = []
+    let word: Vec<u8> = []
+    let started = false
+    let escaped = false
+    let single = false
+    let double = false
+    let backquote = false
+    let parens = false
+    let comment = false
+    for c in text {
+        let quoted = single || double || backquote || parens
+        if comment {
+            // An empty word in quotes right before the comment is lost with it.
+            if c == '\n' {
+                comment = false
+                started = false
+            }
+            continue
+        }
+        if escaped {
+            word.push(match c { 'n' => '\n', 't' => '\t', _ => c })
+            escaped = false
+            started = true
+        } else if c == '\\' {
+            if single { word.push(c) } else { escaped = true }
+        } else if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            if quoted { word.push(c) }
+            else if started {
+                words.push(std.bytes.Bytes.from_vec(std.mem.take(mut word)))
+                started = false
+            }
+        } else if c == '\'' && !double && !parens {
+            // Closing a quote makes a word, even an empty one.
+            if single { started = true }
+            single = !single
+        } else if c == '"' && !single && !parens {
+            if double { started = true }
+            double = !double
+        } else if c == '#' && !quoted && word.is_empty() {
+            comment = true
+        } else {
+            if c == '`' && !single && !double && !parens { backquote = !backquote }
+            if c == ')' && !single && !double && !backquote { parens = !parens }
+            if c == '(' && !single && !double && !backquote {
+                if parens || !word.view_of().ends_with(b"$") { fail bad_words() }
+                parens = true
+            }
+            if !quoted && (c == ';' || c == '&' || c == '|' || c == '<' || c == '>') {
+                // `2>` is a redirection, so the digit is no word of its own.
+                if c == '>' && !word.is_empty() && word[0] >= '0' && word[0] <= '9' { started = false }
+                break
+            }
+            word.push(c)
+            started = true
+        }
+    }
+    if escaped || single || double || backquote || parens { fail bad_words() }
+    if started { words.push(std.bytes.Bytes.from_vec(move word)) }
+    words
+}

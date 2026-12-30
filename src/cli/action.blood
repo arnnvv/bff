@@ -1,0 +1,196 @@
+/// What a key or an event can do.
+namespace bff.cli
+
+/// A text that `change-X` sets directly and `transform-X` sets to the output of a command.
+@derive(Copy, Eq, Show)
+pub enum Field {
+    Query
+    Prompt
+    Ghost
+    Pointer
+    Header
+    HeaderLines
+    Footer
+    InfoCommand
+    /// Several expressions separated by `|` are used in turn. Empty restores the option.
+    Nth
+    WithNth
+    /// What to search for, whatever the query says.
+    Search
+    BorderLabel
+    ListLabel
+    InputLabel
+    HeaderLabel
+    FooterLabel
+    PreviewLabel(Pane)
+}
+
+/// The preview window that an action is about.
+@derive(Copy, Eq, Show)
+pub enum Pane { First, Second }
+
+@derive(Eq, Show)
+pub enum Action {
+    Ignore
+
+    // Leave
+    Accept
+    AcceptNonEmpty
+    AcceptOrPrintQuery
+    PrintQuery
+    Abort
+    /// Clears the query, or aborts if it is empty.
+    Cancel
+    /// Closes the preview window, or aborts if there is none.
+    Close
+    Become(str)
+    /// One more line of output on accept.
+    Print(str)
+    /// Suspend, by default on Ctrl-Z.
+    Suspend
+
+    // Move
+    Up
+    Down
+    UpMatch
+    DownMatch
+    UpSelected
+    DownSelected
+    First
+    Last
+    Best
+    PageUp
+    PageDown
+    HalfPageUp
+    HalfPageDown
+    Position(i64)
+    OffsetUp
+    OffsetDown
+    OffsetMiddle
+    Jump
+    JumpAccept
+    /// Move to the clicked line.
+    Click
+
+    // Select
+    Toggle
+    ToggleIn
+    ToggleOut
+    ToggleAll
+    Select
+    Deselect
+    SelectAll
+    DeselectAll
+    ClearSelection
+    /// 0 turns multi-select off.
+    ChangeMulti(u64)
+
+    // Edit the query
+    BeginningOfLine
+    EndOfLine
+    BackwardChar
+    ForwardChar
+    BackwardWord
+    ForwardWord
+    BackwardSubword
+    ForwardSubword
+    BackwardDeleteChar
+    BackwardDeleteCharEof
+    DeleteChar
+    DeleteCharEof
+    KillLine
+    KillWord
+    KillSubword
+    BackwardKillWord
+    BackwardKillSubword
+    UnixLineDiscard
+    UnixWordRubout
+    Yank
+    ClearQuery
+    ReplaceQuery
+    PreviousHistory
+    NextHistory
+    /// The pressed key itself.
+    PutKey
+    Put(str)
+
+    // The list
+    ToggleSort
+    ToggleTrack
+    ToggleTrackCurrent
+    TrackCurrent
+    UntrackCurrent
+    EnableSearch
+    DisableSearch
+    ToggleSearch
+    EnableRaw
+    DisableRaw
+    ToggleRaw
+    Exclude
+    ExcludeMulti
+    RestoreExcluded
+
+    // Look
+    ClearScreen
+    ToggleWrap
+    ToggleWrapWord
+    ToggleMultiLine
+    ToggleHscroll
+    ToggleZoom
+    ShowInput
+    HideInput
+    ToggleInput
+    ShowHeader
+    HideHeader
+    ToggleHeader
+    Bell
+
+    // Preview
+    ShowPreview(Pane)
+    HidePreview(Pane)
+    TogglePreview(Pane)
+    TogglePreviewWrap(Pane)
+    TogglePreviewWrapWord(Pane)
+    RefreshPreview(Pane)
+    PreviewTop(Pane)
+    PreviewBottom(Pane)
+    PreviewUp(Pane)
+    PreviewDown(Pane)
+    PreviewPageUp(Pane)
+    PreviewPageDown(Pane)
+    PreviewHalfPageUp(Pane)
+    PreviewHalfPageDown(Pane)
+    /// Show the output of this command until the next item.
+    Preview { pane: Pane, command: str }
+    ChangePreview { pane: Pane, command: str }
+    /// Several layouts are used in turn, each applied to the original one with `PreviewWindow.with`.
+    ChangePreviewWindow { pane: Pane, layouts: Vec<str> }
+
+    // Run commands
+    Execute(str)
+    ExecuteSilent(str)
+    Reload { command: str, sync: bool }
+    /// Perform the actions the command prints; read them with `parse_actions`.
+    Transform { command: str, background: bool }
+    TransformField { field: Field, command: str, background: bool }
+    ChangeField { field: Field, value: str }
+    /// Stop background transforms.
+    BgCancel
+    /// Wait for the search to finish before the actions after this one.
+    Wait
+
+    // Bindings
+    Unbind(Vec<Trigger>)
+    Rebind(Vec<Trigger>)
+    ToggleBind(Vec<Trigger>)
+    /// Do what is bound to these.
+    Trigger(Vec<Trigger>)
+}
+
+/// What is bound to a key or an event, or none.
+pub fn Options.actions_for(o: Options, trigger: Trigger) -> Option<view Vec<Action>> {
+    for i in 0..o.binds.len() {
+        if o.binds[i].trigger == trigger { return .Some(o.binds[i].actions) }
+    }
+    .None
+}

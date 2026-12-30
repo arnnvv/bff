@@ -1,0 +1,115 @@
+/// Rewriting text to one byte per character.
+namespace bff.match
+
+/// Remembers how characters are rewritten, for one plan.
+pub struct Memo {
+    /// By character.
+    priv codes: Vec<u8>
+    /// For characters beyond that, like most emoji.
+    priv rare: Vec<(u32, u8)>
+}
+
+/// Not a code that a character beyond ASCII can have.
+priv const UNKNOWN: u8 = 0
+/// The character matches in a way that a byte can't express.
+priv const ODD: u8 = 1
+
+pub fn Memo.new() -> Memo { Memo { codes: [], rare: [] } }
+
+pub fn Memo.clear(mut m: Memo) {
+    m.codes.clear()
+    m.rare.clear()
+}
+
+priv fn code_of(plan: Plan, lane: Lane, c: u32) -> u8 {
+    let class = bff.text.class_of(c)
+    let lower = if lane.fold_case { bff.text.lower(c) } else { c }
+    let folded = if lane.strip_accents { bff.text.strip_accent(lower) } else { lower }
+    let special = plan.special.find_index({ x => x == folded })
+    // The optimal matcher folds only upper case letters, the others fold all.
+    if lower != c && class != .Upper {
+        let kept = if lane.strip_accents { bff.text.strip_accent(c) } else { c }
+        if folded < 128 || special is .Some(_) || kept < 128 || plan.special.contains(kept) { return ODD }
+    }
+    if folded < 128 {
+        let is_letter = folded >= 'a' && folded <= 'z'
+        if lane.fold_case && class == .Upper && is_letter { return (folded - 32).to_u8() }
+        // With folding a byte in upper case would match, but an accent table that yields one makes a character
+        // that matches nothing.
+        let is_word = is_letter || !lane.fold_case && folded >= 'A' && folded <= 'Z' || folded >= '0' && folded <= '9'
+        return if is_word && bff.text.class_of(folded) == class { folded.to_u8() } else { ODD }
+    }
+    if special is .Some(j) {
+        if class == bff.text.class_of(folded) { return SPECIAL + j.to_u8() }
+        return if lane.fold_case && class == .Upper { SPECIAL + j.to_u8() - 32 } else { ODD }
+    }
+    if class == .White { plan.white } else { OTHER + class_number(class) }
+}
+
+/// `scalar_at`, quicker for the usual sequences of three bytes.
+@inline(always) @overflow(wrap)
+priv fn scalar_near(text: [u8], at: u64) -> (u32, u64) {
+    if at + 2 < text.len() {
+        let a = text[at].to_u32()
+        let b = text[at + 1].to_u32()
+        let c = text[at + 2].to_u32()
+        // Not those that could be overlong (E0) or surrogates (ED).
+        if a >= 0xe1 && a <= 0xef && a != 0xed && b & 0xc0 == 0x80 && c & 0xc0 == 0x80 { return ((a & 15) << 12 | (b & 63) << 6 | c & 63, 3u64) }
+        if a >= 0xc2 && a <= 0xdf && b & 0xc0 == 0x80 { return ((a & 31) << 6 | b & 63, 2u64) }
+    }
+    bff.text.scalar_at(text, at)
+}
+
+/// The code of a character, from memory if possible.
+priv fn Memo.code(mut m: Memo, plan: Plan, lane: Lane, c: u32) -> u8 {
+    if c < 65536 {
+        m.codes[c.to_u64()] = code_of(plan, lane, c)
+        return m.codes[c.to_u64()]
+    }
+    let slot = (c & 63).to_u64()
+    if m.rare[slot].0 != c { m.rare[slot] = (c, code_of(plan, lane, c)) }
+    m.rare[slot].1
+}
+
+/// Appends the rewritten `text` to `out`. False if some character needs the reference scorer.
+@overflow(wrap)
+pub fn Memo.rewrite(mut m: Memo, plan: Plan, lane: Lane, text: [u8], mut out: Vec<u8>) -> bool {
+    if m.codes.is_empty() {
+        m.codes = Vec.filled(65536, UNKNOWN)
+        m.rare = Vec.filled(64, (0u32, UNKNOWN))
+    }
+    // No character gets longer.
+    let start = out.len()
+    out.resize_u8(start + text.len(), 0)
+    let to = start
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at] < 128 {
+            // Words are short between other characters, so a call for each run would cost more than it saves.
+            if at + 64 <= text.len() && to + 64 <= out.len() {
+                let v = std.simd.u8x64.load(text, at)
+                let run = (v >= 128u8).bitmask().trailing_zeros()
+                v.store(mut out, to)
+                at += run
+                to += run
+            } else {
+                out[to] = text[at]
+                at += 1
+                to += 1
+            }
+            continue
+        }
+        let (c, len) = scalar_near(text, at)
+        at += len
+        let code = if c < 65536 { m.codes[c.to_u64()] } else { UNKNOWN }
+        if code == UNKNOWN { code = m.code(plan, lane, c) }
+        if code == ODD {
+            out.truncate(start)
+            return false
+        }
+        out[to] = code
+        to += 1
+    }
+    out.truncate(to)
+    true
+}

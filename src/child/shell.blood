@@ -1,0 +1,54 @@
+/// The shell that runs commands, and how it wants its arguments quoted.
+namespace bff.child
+
+/// A command could not be prepared or started.
+@derive(Show)
+pub struct Failed { pub message: str }
+
+@derive(Copy, Eq, Show)
+pub enum Quoting { Posix, Fish, Nushell }
+
+@derive(Eq, Show)
+pub struct Shell {
+    pub program: str
+    /// What stands between the program and the command, usually `-c`.
+    pub args: Vec<str>
+    pub quoting: Quoting
+    pub temp_dir: str
+}
+
+/// `words` is `--with-shell`, already split; empty means `$SHELL -c`.
+pub fn Shell.new(words: Vec<str>) -> Shell needs { std.sys.Env } {
+    let temp_dir = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    if words.is_empty() {
+        return shell_of(std.sys.Env.var_non_empty("SHELL") ?? "sh", ["-c"], temp_dir)
+    }
+    shell_of(words[0], words.slice(1, words.len()), temp_dir)
+}
+
+priv fn shell_of(program: str, args: Vec<str>, temp_dir: str) -> Shell {
+    let names = program.split("/")
+    let quoting: Quoting = match names[names.len() - 1] {
+        "fish" => .Fish,
+        "nu" => .Nushell,
+        _ => .Posix,
+    }
+    Shell { program: program.clone(), args: args.clone(), quoting, temp_dir: temp_dir.clone() }
+}
+
+/// Adds `word` as one argument, whatever it holds. Nothing else in bff quotes for a shell.
+priv fn push_quoted(mut out: Vec<u8>, word: [u8], quoting: Quoting) {
+    let quote: u8 = if quoting == .Nushell { '"' } else { '\'' }
+    out.push(quote)
+    let from: u64 = 0
+    for i in 0..word.len() {
+        let b = word[i]
+        if b != quote && (b != '\\' || quoting == .Posix) { continue }
+        out.push_bytes(word[from..i])
+        out.push_str(if quoting == .Posix { "'\\'" } else { "\\" })
+        // The byte itself follows with the next stretch.
+        from = i
+    }
+    out.push_bytes(word[from..])
+    out.push(quote)
+}

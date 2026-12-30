@@ -1,0 +1,209 @@
+/// The preview window: its text, and scrolling through it.
+namespace bff.ui
+
+/// Time until a preview without output is announced as loading.
+pub const LOADING_NS: u64 = 500_000_000
+/// Time until the output of a running command is shown, so that a quick one appears at once.
+pub const SHOW_NS: u64 = 100_000_000
+
+pub struct Preview {
+    pub content: bff.child.Preview
+    /// Output of the running command while the previous one is still shown.
+    pub next: Option<bff.child.Preview>
+    pub job: Option<u64>
+    pub started: u64
+    /// The first line shown, not counting the fixed ones at the top.
+    pub offset: u64
+    pub following: bool
+    /// The line to scroll to has not arrived yet.
+    pub wanted: Option<u64>
+    /// The item that the scroll expression refers to.
+    pub item: Option<bff.child.Item>
+    pub loading: bool
+}
+
+pub fn Preview.new() -> Preview {
+    Preview {
+        content: bff.child.Preview.new(false, 8), next: .None, job: .None, started: 0
+        offset: 0, following: false, wanted: .None, item: .None, loading: false
+    }
+}
+
+/// How the text is laid out: the size of the window and its options.
+@derive(Copy)
+pub struct Page {
+    pub columns: u64
+    pub rows: u64
+    pub wrap: bool
+    pub by_word: bool
+    pub sign_width: u64
+    pub header_lines: u64
+    pub tabstop: u64
+}
+
+/// The lines that scroll, and where the last page of them starts.
+@derive(Copy, Eq, Show)
+pub struct Scroll {
+    pub header: u64
+    pub header_rows: u64
+    pub lines: u64
+    /// Rows of the window left for them.
+    pub rows: u64
+    pub bottom: u64
+}
+
+pub fn Page.rows_of(p: Page, text: [u8]) -> Vec<Range> {
+    if !p.wrap || p.columns == 0 { return [.{ from: 0, to: text.len }] }
+    let how = Breaking { multi_line: false, columns: p.columns, sign_width: p.sign_width, by_word: p.by_word, tabstop: p.tabstop }
+    break_rows(text, how, std.u64.MAX).rows
+}
+
+priv fn Page.height(p: Page, text: [u8]) -> u64 { if p.wrap { p.rows_of(text).len() } else { 1 } }
+
+/// Lines that stay at the top, and the rows they take. There must be room and text left for others.
+priv fn Page.header(p: Page, lines: [bff.ansi.Parsed]) -> (u64, u64) {
+    if p.header_lines == 0 || p.header_lines >= lines.len { return (0, 0) }
+    let rows: u64 = 0
+    for line in lines[0..p.header_lines] {
+        rows += p.height(line.text)
+        if rows >= p.rows { return (0, 0) }
+    }
+    (p.header_lines, rows)
+}
+
+/// How many whole lines from `start` on fit into `rows`, but at least one.
+priv fn Page.lines_in(p: Page, lines: [bff.ansi.Parsed], start: i64, down: bool, rows: u64, cycle: bool) -> u64 {
+    let total = lines.len.to_i64()
+    let left = rows
+    let count: u64 = 0
+    let at = start
+    while count < lines.len {
+        if at < 0 || at >= total {
+            if !cycle { break }
+            at = (at + total) % total
+        }
+        let height = p.height(lines[at.to_u64()].text)
+        if height > left { break }
+        left -= height
+        count += 1
+        at += if down { 1 } else { -1 }
+    }
+    std.num.max(count, 1)
+}
+
+pub fn Page.scroll(p: Page, lines: [bff.ansi.Parsed]) -> Scroll {
+    let (header, header_rows) = p.header(lines)
+    let s = Scroll { header, header_rows, lines: lines.len - header, rows: less(p.rows, header_rows), bottom: header }
+    if s.rows == 0 || s.lines == 0 { return s }
+    s.bottom = lines.len - p.lines_in(lines[header..], s.lines.to_i64() - 1, false, s.rows, false)
+    s
+}
+
+pub fn Scroll.clamp(s: Scroll, offset: u64) -> u64 { std.num.max(std.num.min(offset, less(s.header + s.lines, 1)), s.header) }
+
+pub fn Scroll.can_scroll(s: Scroll, offset: u64) -> bool { s.lines > 0 && (s.bottom > s.header || offset > s.header) }
+
+/// First row and length of the scrollbar's thumb.
+pub fn Scroll.bar(s: Scroll, offset: u64) -> (u64, u64) {
+    let span = s.bottom - s.header
+    if span == 0 { return (0, 0) }
+    let length = std.num.max(s.rows * (s.lines - span) / s.lines, 1)
+    (less(s.rows, length) * std.num.min(less(offset, s.header), span) / span, length)
+}
+
+/// Sets the first line; one at the very top stays there whatever the header does.
+pub fn Preview.go_to(mut p: Preview, scroll: Scroll, offset: u64) {
+    p.wanted = .None
+    p.offset = if offset == scroll.header { 0 } else { offset }
+}
+
+pub fn Preview.scroll_by(mut p: Preview, page: Page, amount: i64, cycle: bool) {
+    let scroll = page.scroll(p.content.lines)
+    let old = scroll.clamp(p.offset)
+    p.wanted = .None
+    if !scroll.can_scroll(old) { return }
+    let from = scroll.header.to_i64()
+    let lines = scroll.lines.to_i64()
+    let to = old.to_i64() + amount
+    let new = if cycle { ((to - from) % lines + lines) % lines + from } else { std.num.clamp(to, from, from + lines - 1) }
+    if new != old.to_i64() { p.following = new > old.to_i64() && new >= scroll.bottom.to_i64() }
+    p.go_to(scroll, new.to_u64())
+}
+
+/// `divisor` 2 scrolls half a page.
+pub fn Preview.scroll_page(mut p: Preview, page: Page, down: bool, divisor: u64, cycle: bool) {
+    let scroll = page.scroll(p.content.lines)
+    if scroll.lines == 0 { return }
+    let start = scroll.clamp(p.offset).to_i64() - scroll.header.to_i64() - if down { 0 } else { 1 }
+    let around = cycle && scroll.bottom > scroll.header
+    let body: [bff.ansi.Parsed] = p.content.lines[scroll.header..]
+    let count = page.lines_in(body, start, down, std.num.max(scroll.rows / divisor, 1), around).to_i64()
+    p.scroll_by(page, if down { count } else { -count }, cycle)
+}
+
+pub fn Preview.top(mut p: Preview, page: Page) {
+    let scroll = page.scroll(p.content.lines)
+    if scroll.bottom > scroll.header { p.following = false }
+    p.go_to(scroll, 0)
+}
+
+pub fn Preview.bottom(mut p: Preview, page: Page) {
+    p.following = true
+    let scroll = page.scroll(p.content.lines)
+    p.go_to(scroll, scroll.bottom)
+}
+
+/// The first line that `+SCROLL[OFFSETS][/DENOM]` asks for, once its fields are filled in.
+pub fn scroll_target(expression: [u8], rows: u64) -> u64 {
+    let kept: Vec<u8> = []
+    for b in expression { if (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '/' { kept.push(b) } }
+    let line: i64 = -1
+    let at: u64 = 0
+    while at < kept.len() {
+        let sign: i64 = if kept[at] == '-' { -1 } else { 1 }
+        if kept[at] == '+' || kept[at] == '-' { at += 1 }
+        let divides = at < kept.len() && kept[at] == '/'
+        if divides { at += 1 }
+        let value: i64 = 0
+        let start = at
+        while at < kept.len() && kept[at] >= '0' && kept[at] <= '9' {
+            value = std.num.min(value * 10 + (kept[at] - '0').to_i64(), 1_000_000_000)
+            at += 1
+        }
+        if divides {
+            if value > 0 { line -= rows.to_i64() / value }
+            break
+        }
+        if start > 0 && kept[start - 1] != '/' { line += sign * value }
+    }
+    std.num.max(line, 0).to_u64()
+}
+
+/// Shows the new output instead of the old. `target` is the line to start at.
+pub fn Preview.show_next(mut p: Preview, page: Page, follow: bool, target: u64) {
+    let .Some(next) = std.mem.replace(mut p.next, .None) else { return }
+    p.content = next
+    p.loading = false
+    p.following = follow
+    p.offset = if follow { 0 } else { target }
+    p.wanted = if !follow && target > 0 { .Some(target) } else { .None }
+    p.keep_up(page)
+}
+
+/// After more output or another size: stay at the end when following, and go to a line that has arrived.
+pub fn Preview.keep_up(mut p: Preview, page: Page) {
+    let count = p.content.lines.len()
+    if p.following {
+        let bottom = page.scroll(p.content.lines).bottom
+        p.offset = if page.wrap { bottom } else { std.num.max(p.offset, bottom) }
+        p.offset = std.num.min(p.offset, less(count, 1))
+        return
+    }
+    if p.wanted is .Some(target) {
+        if target < count {
+            p.offset = target
+            p.wanted = .None
+        }
+    }
+    p.offset = std.num.min(p.offset, less(count, 1))
+}

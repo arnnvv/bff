@@ -1,0 +1,482 @@
+/// Matching a chunk of lines with the block scans. The results are exactly those of the reference.
+namespace bff.match
+
+/// Work space of one thread, kept from chunk to chunk.
+pub struct Scratch {
+    priv masks: Masks
+    priv bounds: Bounds64
+    priv work: Work
+    priv memos: Vec<Memo>
+    /// The text, rewritten for each lane.
+    priv lanes: Vec<Vec<u8>>
+    /// Lines to score: the bound of the key, and where the line ends.
+    priv queue: Vec<u64>
+    /// Lines that match all groups so far, and those that match the current one or its current alternative.
+    priv all: Vec<u64>
+    priv group: Vec<u64>
+    priv alternative: Vec<u64>
+    /// For `--nth`: the fields of one line for each lane, and where they are there and in the line.
+    priv fields: Vec<Vec<u8>>
+    priv places: Vec<(Place, u64)>
+    pub kept: Kept
+    /// Lines that `Loose` lets through.
+    priv candidates: Kept
+}
+
+pub fn Scratch.new() -> Scratch {
+    Scratch {
+        masks: Masks.new(), bounds: Bounds64.new(), work: Work.new(), memos: [], lanes: [], queue: []
+        all: Vec.filled(SEGMENT_WORDS, 0u64), group: Vec.filled(SEGMENT_WORDS, 0u64), alternative: Vec.filled(SEGMENT_WORDS, 0u64)
+        fields: [], places: [], kept: Kept.new(), candidates: Kept.new()
+    }
+}
+
+/// Must be called before the first chunk of another plan.
+pub fn Scratch.reset(mut s: Scratch) { for memo in mut s.memos { memo.clear() } }
+
+/// Lines to search, `from..to` of a text whose byte before `from` is a separator. At least 64 bytes must follow.
+@derive(Copy)
+pub struct Lines {
+    pub from: u64
+    pub to: u64
+    /// The number of the first line.
+    pub first: u64
+    pub count: u64
+    pub is_ascii: bool
+    /// Whether later lines win ties.
+    pub reversed: bool
+    /// Keys from here on are known not to be among the best, unless it is the largest number.
+    pub limit: u64
+}
+
+@inline(always)
+pub fn order_of(index: u64, reversed: bool) -> u64 { if reversed { std.u64.MAX - index } else { index } }
+
+/// Adds the matching lines to `tally`. False, and nothing added, if the reference must do it.
+pub fn Plan.scan(plan: Plan, mut s: Scratch, text: [u8], lines: Lines, mut tally: Tally) -> bool {
+    if plan.groups.is_empty() {
+        s.kept.stop()
+        tally.matched += lines.count
+        keep_first(lines, mut tally)
+        return true
+    }
+    if lines.is_ascii {
+        plan.scan_text(mut s, text, true, lines, mut tally)
+        return true
+    }
+    while s.memos.len() < plan.lanes.len() {
+        s.memos.push(Memo.new())
+        s.lanes.push([])
+    }
+    if plan.loose is .Some(loose) { if plan.scan_loosely(loose, mut s, text, lines, mut tally) { return true } }
+    for i in 0..plan.lanes.len() {
+        let out: Vec<u8> = std.mem.take(mut s.lanes[i])
+        out.clear()
+        out.reserve(lines.to - lines.from + 65)
+        out.push(plan.separator)
+        let fine = s.memos[i].rewrite(plan, plan.lanes[i], text[lines.from..lines.to], mut out)
+        let to = out.len()
+        out.resize_u8(to + 64, 0)
+        s.lanes[i] = move out
+        if !fine { return false }
+        if i + 1 == plan.lanes.len() { plan.scan_text(mut s, text, false, Lines { from: 1, to, ..lines }, mut tally) }
+    }
+    true
+}
+
+/// All lines match equally well. A tally that keeps all gets them in order of the input.
+priv fn keep_first(lines: Lines, mut tally: Tally) {
+    let n = std.num.min(lines.count, tally.top.limit)
+    for i in 0..n {
+        let index = if lines.reversed && !tally.top.keeps_all() { lines.first + lines.count - 1 - i } else { lines.first + i }
+        let hit = Hit { key: 0, order: order_of(index, lines.reversed) }
+        if !tally.top.takes(hit) { return }
+        tally.top.push(hit)
+    }
+}
+
+/// The text that lane `i` reads.
+@inline(always)
+priv fn lane_text(text: [u8], lanes: Vec<Vec<u8>>, is_ascii: bool, i: u64) -> [u8] from { text, lanes } { if is_ascii { text } else { lanes[i].view_of() } }
+
+fn Plan.scan_text(plan: Plan, mut s: Scratch, text: [u8], is_ascii: bool, lines: Lines, mut tally: Tally) {
+    // Borrowed apart from the rest of the scratch, which changes while they are read.
+    let lanes: Vec<Vec<u8>> = std.mem.take(mut s.lanes)
+    let main = lane_text(text, lanes, is_ascii, plan.groups[0][0].patterns[0].lane)
+    let at = lines.from
+    let index = lines.first
+    while at < lines.to {
+        let end = segment_end(main, at, lines.to, plan.separator)
+        let limit = tally.top.key_limit(order_of(if lines.reversed { lines.first + lines.count - 1 } else { index }, lines.reversed), lines.limit)
+        if end == at {
+            let place = Place { from: at, to: std.bytes.find_byte(main, at, lines.to, plan.separator) }
+            if plan.key_of_line(mut s, text, lanes, is_ascii, place, limit) is .Some(key) {
+                s.kept.push(index, if is_ascii && place.from > 0 { place.from << 32 | place.to } else { 0 })
+                tally.matched += 1
+                tally.top.push(Hit { key, order: order_of(index, lines.reversed) })
+            }
+            index += 1
+            at = place.to + 1
+            continue
+        }
+        let place = Segment { at, end, index, reversed: lines.reversed, limit, is_text: is_ascii }
+        if plan.simple { plan.simple_segment(mut s, main, place, mut tally) } else { plan.any_segment(mut s, text, lanes, is_ascii, place, mut tally) }
+        index += bits_in(s.masks.ends, place.words())
+        at = end
+    }
+    s.lanes = move lanes
+}
+
+@derive(Copy)
+priv struct Segment { priv at: u64, priv end: u64, priv index: u64, priv reversed: bool, priv limit: u64, priv is_text: bool }
+
+priv fn Segment.words(s: Segment) -> u64 { (s.end - s.at + 63) >> 6 }
+
+@overflow(wrap)
+fn bits_in(mask: [u64], words: u64) -> u64 {
+    let n: u64 = 0
+    for x in mask[0..words] { n += x.popcount() }
+    n
+}
+
+/// The number of the line that ends there.
+@overflow(wrap)
+priv fn Segment.index_at(s: Segment, ends: [u64], offset: u64) -> u64 {
+    let word = offset >> 6
+    s.index + bits_in(ends, word) + (ends[word] & ((1u64 << (offset & 63)) - 1)).popcount()
+}
+
+/// Whether a key can't be among the best.
+@inline(always)
+priv fn is_beyond(key: u64, limit: u64) -> bool { key >= limit && limit != std.u64.MAX }
+
+@inline(always) @overflow(wrap)
+priv fn Plan.simple_key(plan: Plan, score: i32, length: u64) -> u64 {
+    let worst = (65535 - std.num.clamp(score, 0, 65535)).to_u64()
+    if plan.by_length { (worst << 16) | std.num.min(length, 65535) } else { worst }
+}
+
+/// Without the white space around it.
+@inline(always) @overflow(wrap)
+priv fn trimmed(t: Tables, text: [u8], line: Place) -> u64 {
+    let from = line.from
+    let to = line.to
+    if from == to || text[from] > 32 && text[from] < 128 && text[to - 1] > 32 && text[to - 1] < 128 { return to - from }
+    while to > from && t.is_white(text[to - 1]) { to -= 1 }
+    while from < to && t.is_white(text[from]) { from += 1 }
+    to - from
+}
+
+/// One fuzzy pattern ranked by score and length. Lines get a score only if a cheap bound says that they can still
+/// be among the best.
+@overflow(wrap)
+priv fn Plan.simple_segment(plan: Plan, mut s: Scratch, text: [u8], g: Segment, mut tally: Tally) {
+    let p: view Pattern = plan.groups[0][0].patterns[0]
+    let t: view Tables = plan.tables
+    let rows = p.rows.to_i32()
+    let worst: i32 = if g.limit == std.u64.MAX { 0 } else { 65535 - (if plan.by_length { g.limit >> 16 } else { g.limit }).to_i32() }
+    let one = rows == 1
+    let saturated = !one && worst >= 25 * rows + 7
+    let found = if one { scan_one(p, t, mut s.masks, text, g.at, g.end, plan.separator) }
+        else if saturated { scan_hopeful(p, t, mut s.masks, text, g.at, g.end, plan.separator, worst) }
+        else { scan_fuzzy(p, mut s.masks, text, g.at, g.end, plan.separator) }
+    tally.matched += found
+    if found == 0 { return }
+    s.kept.take(s.masks.ends, s.masks.hits, g.words(), g.index, found, if g.is_text { g.at } else { 0 })
+    if tally.top.keeps_all() {
+        plan.score_all(mut s, text, g, mut tally)
+        return
+    }
+    let only_hopeful = saturated || one && worst > 16
+    let line_from: u64 = 0
+    s.queue.clear()
+    for w in 0..g.words() {
+        let ends = s.masks.ends[w]
+        let lines = if only_hopeful { s.masks.hopeful[w] } else { s.masks.hits[w] }
+        while lines != 0 {
+            let low = lines & (0 - lines)
+            lines ^= low
+            let b = w * 64 + low.trailing_zeros()
+            let before = ends & (low - 1)
+            let a = if before != 0 { w * 64 + 64 - before.leading_zeros() } else { line_from }
+            let line = Place { from: g.at + a, to: g.at + b }
+            let bound: i32 = if one && s.masks.hopeful[w] & low == 0 { 16 }
+                else if one || saturated { if s.masks.ten[w] & low != 0 { 26 * rows + 10 } else { 25 * rows + 9 } }
+                else if b - a <= BOUND_WORDS * 64 { line_bound(p, mut s.bounds, text, line.from, b - a) }
+                else { 26 * rows + 10 }
+            let key = plan.simple_key(bound, trimmed(t, text, line))
+            if is_beyond(key, g.limit) { continue }
+            s.queue.push((key << 32) | a << 16 | b)
+        }
+        if ends != 0 { line_from = w * 64 + 64 - ends.leading_zeros() }
+    }
+    // Best bounds first: they raise the limit fastest, so that most of the others need no score.
+    if s.queue.len() > 1 { s.queue.sort_unstable() }
+    for x in s.queue {
+        let limit = std.num.min(g.limit, tally.top.key_limit(0, std.u64.MAX))
+        if is_beyond(x >> 32, limit) { break }
+        let a = (x >> 16) & 0xffff
+        let b = x & 0xffff
+        let line = Place { from: g.at + a, to: g.at + b }
+        let score = plan.score_place(mut s, text, g, a, b)
+        let index = g.index_at(s.masks.ends, b)
+        tally.top.push(Hit { key: plan.simple_key(score, trimmed(t, text, line)), order: order_of(index, g.reversed) })
+    }
+}
+
+/// The score of the line at `a..b` of a segment whose masks are ready.
+@inline(always) @overflow(wrap)
+priv fn Plan.score_place(plan: Plan, mut s: Scratch, text: [u8], g: Segment, a: u64, b: u64) -> i32 {
+    let p: view Pattern = plan.groups[0][0].patterns[0]
+    if (b - a) * p.rows > MAX_CELLS { return score_greedy(p, plan, text, Place { from: g.at + a, to: g.at + b }) }
+    score_rows(p, plan.tables, false, s.masks.union, mut s.work.at, mut s.work.score, mut s.work.run_bonus, text, g.at, a, b).0
+}
+
+/// Scores all lines that match.
+@overflow(wrap)
+priv fn Plan.score_all(plan: Plan, mut s: Scratch, text: [u8], g: Segment, mut tally: Tally) {
+    let line_from: u64 = 0
+    let index = g.index
+    for w in 0..g.words() {
+        let ends = s.masks.ends[w]
+        let hits = s.masks.hits[w]
+        while ends != 0 {
+            let bit = ends.trailing_zeros()
+            ends &= ends - 1
+            let b = w * 64 + bit
+            if (hits >> bit) & 1 != 0 {
+                let score = plan.score_place(mut s, text, g, line_from, b)
+                let length = trimmed(plan.tables, text, Place { from: g.at + line_from, to: g.at + b })
+                tally.top.push(Hit { key: plan.simple_key(score, length), order: order_of(index, g.reversed) })
+            }
+            index += 1
+            line_from = b + 1
+        }
+    }
+}
+
+/// The score by the greedy matcher of a line that is known to match.
+priv fn score_greedy(p: Pattern, plan: Plan, text: [u8], line: Place) -> i32 {
+    if greedy_bytes(p, plan, text, line) is .Some(m) { m.score.to_i32() } else { 0 }
+}
+
+/// Fills `s.all` with the lines that can match. Returns how many, and whether they are sure to.
+@overflow(wrap)
+priv fn Plan.candidates(plan: Plan, mut s: Scratch, text: [u8], lanes: Vec<Vec<u8>>, is_ascii: bool, g: Segment) -> (u64, bool) {
+    let words = g.words()
+    let sure = true
+    for n in 0..plan.groups.len() {
+        for w in 0..words { s.group[w] = 0 }
+        for alternative in plan.groups[n] {
+            let exact = alternative.patterns.all({ p => p.sure })
+            sure = sure && exact
+            for w in 0..words { s.alternative[w] = 0 }
+            for p in alternative.patterns {
+                let here = lane_text(text, lanes, is_ascii, p.lane)
+                let _ = if p.kind == .Fuzzy { scan_fuzzy(p, mut s.masks, here, g.at, g.end, plan.separator) } else { scan_exact(p, mut s.masks, here, g.at, g.end, plan.separator) }
+                for w in 0..words { s.alternative[w] |= s.masks.hits[w] }
+            }
+            // A line that fails a necessary condition is sure not to match; one that meets it may still fail.
+            for w in 0..words {
+                let hits = s.alternative[w]
+                s.group[w] |= if !alternative.inverse { hits } else if exact { s.masks.ends[w] & (hits ^ std.u64.MAX) } else { s.masks.ends[w] }
+            }
+        }
+        let left: u64 = 0
+        for w in 0..words {
+            if n > 0 { s.group[w] &= s.all[w] }
+            s.all[w] = s.group[w]
+            left += s.group[w].popcount()
+        }
+        if left == 0 { return (0, true) }
+        if n + 1 == plan.groups.len() { return (left, sure) }
+    }
+    (0, true)
+}
+
+/// Any query.
+@overflow(wrap)
+priv fn Plan.any_segment(plan: Plan, mut s: Scratch, text: [u8], lanes: Vec<Vec<u8>>, is_ascii: bool, g: Segment, mut tally: Tally) {
+    let (count, sure) = plan.candidates(mut s, text, lanes, is_ascii, g)
+    s.kept.take(s.masks.ends, s.all, g.words(), g.index, count, if g.is_text { g.at } else { 0 })
+    if sure {
+        tally.matched += count
+        if is_beyond(0, g.limit) { return }
+    }
+    if count == 0 { return }
+    let line_from: u64 = 0
+    let limit = g.limit
+    for w in 0..g.words() {
+        let ends = s.masks.ends[w]
+        let lines = s.all[w]
+        while lines != 0 {
+            let low = lines & (0 - lines)
+            lines ^= low
+            let b = w * 64 + low.trailing_zeros()
+            let before = ends & (low - 1)
+            let a = if before != 0 { w * 64 + 64 - before.leading_zeros() } else { line_from }
+            let key: u64 = 0
+            if plan.ranked || !sure {
+                let .Some(found) = plan.key_of_line(mut s, text, lanes, is_ascii, Place { from: g.at + a, to: g.at + b }, limit) else { continue }
+                key = found
+                if !sure { tally.matched += 1 }
+            }
+            if is_beyond(key, limit) { continue }
+            tally.top.push(Hit { key, order: order_of(g.index_at(s.masks.ends, b), g.reversed) })
+            limit = std.num.min(limit, tally.top.key_limit(0, std.u64.MAX))
+        }
+        if ends != 0 { line_from = w * 64 + 64 - ends.leading_zeros() }
+    }
+}
+
+/// The extent of all matches in a line, as `Bounds` of the reference.
+@derive(Copy) priv struct Extent { priv start: i64, priv first_end: i64, priv end: i64, priv score: i64 }
+
+/// The sort key of a line, or `None` if it doesn't match. If the key is beyond `limit`, any other key that is.
+priv fn Plan.key_of_line(plan: Plan, mut s: Scratch, text: [u8], lanes: Vec<Vec<u8>>, is_ascii: bool, line: Place, limit: u64) -> Option<u64> {
+    if !plan.nth.is_empty() { plan.split_line(mut s, text, lanes, is_ascii, line) }
+    let quick: Extent = plan.match_line(mut s, text, lanes, is_ascii, line, false)?
+    if !plan.ranked { return .Some(0) }
+    let extent = quick
+    if plan.search.trace {
+        // Finding where a match starts takes long, so look at the score first.
+        let best = (LIMIT - std.num.clamp(quick.score, 0, LIMIT)).to_u64() << (16 * (plan.criteria.len() - 1))
+        if is_beyond(best, limit) { return .Some(best) }
+        extent = plan.match_line(mut s, text, lanes, is_ascii, line, true)?
+    }
+    let main = lane_text(text, lanes, is_ascii, 0)
+    let key: u64 = 0
+    for criterion in plan.criteria { key = key << 16 | std.num.clamp(plan.criterion_of(criterion, main, line, extent), 0, LIMIT).to_u64() }
+    .Some(key)
+}
+
+/// Matches all groups in the line, or in its fields.
+priv fn Plan.match_line(plan: Plan, mut s: Scratch, text: [u8], lanes: Vec<Vec<u8>>, is_ascii: bool, line: Place, trace: bool) -> Option<Extent> {
+    let clip: i64 = if plan.clips { LIMIT } else { std.i64.MAX }
+    let extent = Extent { start: clip, first_end: clip, end: 0, score: 0 }
+    for group in plan.groups {
+        let m: Match = plan.match_group(group, mut s, text, lanes, is_ascii, line, trace)?
+        extent.score += m.score
+        if m.start == m.end { continue }
+        extent.start = std.num.min(extent.start, m.start.to_i64())
+        extent.first_end = std.num.min(extent.first_end, m.end.to_i64())
+        extent.end = std.num.max(extent.end, m.end.to_i64())
+    }
+    .Some(extent)
+}
+
+/// `find_group` of the reference.
+priv fn Plan.match_group(plan: Plan, group: [Alternative], mut s: Scratch, text: [u8], lanes: Vec<Vec<u8>>, is_ascii: bool, line: Place, trace: bool) -> Option<Match> {
+    let held: Option<Match> = .None
+    for alternative in group {
+        let found: Option<Match> = .None
+        for p in alternative.patterns {
+            if found is .Some(_) { break }
+            if plan.nth.is_empty() {
+                found = find_bytes(p, plan, mut s.work, lane_text(text, lanes, is_ascii, p.lane), line, trace)
+                continue
+            }
+            for (place, start) in s.places {
+                let m = find_bytes(p, plan, mut s.work, s.fields[if is_ascii { 0 } else { p.lane }], place, trace)
+                if m is .Some(m) {
+                    found = .Some(Match { start: m.start + start, end: m.end + start, score: m.score })
+                    break
+                }
+            }
+        }
+        if alternative.inverse {
+            if found is .None { held = .Some(Match { start: 0, end: 0, score: 0 }) }
+        } else if found is .Some(_) {
+            return found
+        }
+    }
+    held
+}
+
+/// `criterion_value` of the reference.
+priv fn Plan.criterion_of(plan: Plan, criterion: Criterion, text: [u8], line: Place, e: Extent) -> i64 {
+    let t: view Tables = plan.tables
+    if criterion == .Score { return LIMIT - std.num.clamp(e.score, 0, LIMIT) }
+    if criterion == .Length { return std.num.min(trimmed(t, text, line).to_i64(), LIMIT) }
+    if e.end == 0 { return LIMIT }
+    let here = text[line.from..line.to]
+    let n = here.len()
+    if criterion == .Chunk {
+        let start = e.start.to_u64()
+        let end = e.end.to_u64()
+        while start > 0 && !t.is_white(here[start - 1]) { start -= 1 }
+        while end < n && !t.is_white(here[end]) { end += 1 }
+        return (end - start).to_i64()
+    }
+    if criterion == .Pathname {
+        let at = n
+        while at > 0 && here[at - 1] != '/' && here[at - 1] != '\\' { at -= 1 }
+        let separator = at.to_i64() - 1
+        return if separator <= e.start { e.start - separator } else { LIMIT }
+    }
+    let leading: u64 = 0
+    while leading < n && t.is_white(here[leading]) { leading += 1 }
+    let indent = std.num.min(leading.to_i64(), e.start)
+    if criterion == .Begin { return e.first_end - indent }
+    LIMIT - LIMIT * (e.end - indent) / (std.num.min(trimmed(t, text, line).to_i64(), LIMIT) + 1)
+}
+
+/// Copies the fields that `--nth` selects, each after a separator, so that they look like lines.
+priv fn Plan.split_line(plan: Plan, mut s: Scratch, text: [u8], lanes: Vec<Vec<u8>>, is_ascii: bool, line: Place) {
+    let main = lane_text(text, lanes, is_ascii, 0)
+    let ends = field_ends(main, line, plan.delimiter)
+    // Where the first field starts: blanks before it belong to none.
+    let first = if plan.delimiter.is_empty() { skip_blanks(main, line.from, line.to) } else { line.from }
+    let n = ends.len().to_i64()
+    let used = if is_ascii { 1u64 } else { plan.lanes.len() }
+    while s.fields.len() < used { s.fields.push([]) }
+    for i in 0..used { s.fields[i].clear() }
+    s.places.clear()
+    for r in 0..plan.nth.len() {
+        let range = plan.nth[r]
+        let from = std.num.max(if range.first < 0 { range.first + n + 1 } else { range.first }, 1)
+        let to = std.num.min(if range.last < 0 { range.last + n + 1 } else { range.last }, n)
+        let field = Place { from: line.from, to: line.from }
+        if from <= to { field = Place { from: if from == 1 { first } else { ends[(from - 2).to_u64()] }, to: ends[(to - 1).to_u64()] } }
+        // Without its last delimiter, so that `foo$` can match there.
+        if r + 1 == plan.nth.len() && !plan.delimiter.is_empty() && main[field.from..field.to].ends_with(plan.delimiter) { field.to -= plan.delimiter.len() }
+        let at = s.fields[0].len() + 1
+        for i in 0..used {
+            s.fields[i].push(plan.separator)
+            s.fields[i].push_bytes(lane_text(text, lanes, is_ascii, i)[field.from..field.to])
+        }
+        s.places.push((Place { from: at, to: at + field.to - field.from }, field.from - line.from))
+    }
+    for i in 0..used { s.fields[i].resize_u8(s.fields[i].len() + 64, 0) }
+}
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' }
+
+priv fn skip_blanks(text: [u8], from: u64, to: u64) -> u64 {
+    let at = from
+    while at < to && is_blank(text[at]) { at += 1 }
+    at
+}
+
+/// Where the fields of a line end, delimiters included.
+priv fn field_ends(text: [u8], line: Place, delimiter: [u8]) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    if delimiter.is_empty() {
+        let at = skip_blanks(text, line.from, line.to)
+        while at < line.to {
+            while at < line.to && !is_blank(text[at]) { at += 1 }
+            at = skip_blanks(text, at, line.to)
+            ends.push(at)
+        }
+        return ends
+    }
+    let from = line.from
+    loop {
+        let found = std.bytes.find(text, from, line.to, delimiter)
+        if found == line.to { break }
+        from = found + delimiter.len()
+        ends.push(from)
+    }
+    ends.push(line.to)
+    ends
+}

@@ -1,0 +1,129 @@
+/// `--preview-window`.
+namespace bff.cli
+
+priv fn is_digits(text: str) -> bool { !text.is_empty() && std.text.skip_bytes(text, 0, { b => std.text.is_ascii_digit(b) }) == text.len() }
+
+/// A number without leading zeros, from 1.
+priv fn is_positive(text: str) -> bool { is_digits(text) && text.byte(0) != '0' }
+
+/// `~N`, but not `~007`.
+priv fn is_header(token: str) -> bool {
+    token.starts_with("~") && (token == "~0" || is_positive(token[1..]))
+}
+
+priv fn is_size(token: str) -> bool {
+    is_digits(if token.ends_with("%") { token[..token.len() - 1] } else { token })
+}
+
+priv fn digits_end(text: str, from: u64) -> u64 { std.text.skip_bytes(text, from, { b => std.text.is_ascii_digit(b) }) }
+
+/// `[+{N}][+N][-N]...[/N]`, where `-/N` counts from the bottom.
+priv fn is_scroll(token: str) -> bool {
+    let at: u64 = 0
+    if token.starts_with("+{") {
+        let close = token.find("}") ?? return false
+        let field: view str = token[2..close]
+        let number: view str = if field.starts_with("-") { field[1..] } else { field }
+        if field != "n" && !is_digits(number) { return false }
+        at = close + 1
+    }
+    while at < token.len() && (token.byte(at) == '+' || token.byte(at) == '-') {
+        let end = digits_end(token, at + 1)
+        if end == at + 1 { break }
+        at = end
+    }
+    if at == token.len() { return true }
+    let share: view str = token[at..]
+    if share.starts_with("-") { share = share[1..] }
+    share.starts_with("/") && is_positive(share[1..])
+}
+
+/// `<30(up,40%)`: the threshold, the layout in the parentheses, and the length of it all.
+priv fn split_alternative(text: str) -> Option<(str, str, u64)> {
+    if !text.starts_with("<") { return .None }
+    let digits = digits_end(text, 1)
+    if !is_positive(text[1..digits]) || digits >= text.len() || text.byte(digits) != '(' { return .None }
+    let close = std.text.skip_bytes(text, digits + 1, { b => b != ')' && b != '<' })
+    if close == digits + 1 || close == text.len() || text.byte(close) != ')' { return .None }
+    .Some((text[1..digits].clone(), text[digits + 1..close].clone(), close + 1))
+}
+
+/// The window with one word of the option applied. `fresh` is what `default` restores.
+priv fn apply_word(move w: PreviewWindow, word: str, fresh: Border) -> PreviewWindow fails { Usage } {
+    match word {
+        "default" => return PreviewWindow { border: fresh },
+        "hidden" => w.hidden = true,
+        "nohidden" => w.hidden = false,
+        "wrap" | "wrap-word" | "nowrap" => {
+            w.wrap = word != "nowrap"
+            w.wrap_word = word == "wrap-word"
+        },
+        "cycle" => w.cycle = true,
+        "nocycle" => w.cycle = false,
+        "follow" => w.follow = true,
+        "nofollow" => w.follow = false,
+        "info" => w.info = true,
+        "noinfo" => w.info = false,
+        "up" | "top" => w.edge = .Up,
+        "down" | "bottom" => w.edge = .Down,
+        "left" => w.edge = .Left,
+        "right" => w.edge = .Right,
+        "next" => w.edge = .Next,
+        "rounded" | "border" => w.border = .Rounded,
+        "sharp" => w.border = .Sharp,
+        "noborder" => w.border = .None,
+        "border-up" => w.border = .Top,
+        "border-down" => w.border = .Bottom,
+        _ => {
+            if word.starts_with("border-") && word != "border-inline" && (try Border.parse(word[7..])) is .Ok(border) {
+                w.border = border
+            } else if is_header(word) {
+                w.header_lines = std.num.min(integer(word[1..])?, MOST_CELLS).to_u64()
+            } else if is_size(word) {
+                w.size = parse_size(word, 99, "window size")?
+            } else if is_scroll(word) {
+                w.scroll = word.clone()
+            } else {
+                fail Usage { message: "invalid preview window option: $word" }
+            }
+        },
+    }
+    w
+}
+
+priv fn names_edge(word: str) -> bool {
+    match word {
+        "up" | "top" | "down" | "bottom" | "left" | "right" | "next" => true,
+        _ => false,
+    }
+}
+
+/// The window with the option text applied. The second pane takes its place from the first one.
+pub fn PreviewWindow.with(move window: PreviewWindow, text: str, pane: Pane, fresh: Border) -> PreviewWindow fails { Usage } {
+    let alternative: Option<(str, str)> = .None
+    let at: u64 = 0
+    loop {
+        at = std.text.skip_bytes(text, at, { b => b == ',' || b == ':' })
+        if at == text.len() { break }
+        if split_alternative(text[at..]) is .Some((threshold, layout, length)) {
+            if pane == .Second { fail bad("preview2 does not support alternative layouts") }
+            let _ = integer(threshold)?
+            alternative = .Some((threshold, layout))
+            at += length
+            continue
+        }
+        let end = std.text.skip_bytes(text, at, { b => b != ',' && b != ':' })
+        let word = text[at..end].clone()
+        if pane == .Second && names_edge(word) { fail bad("preview2 position is determined by the primary preview") }
+        window = apply_word(move window, word, fresh)?
+        at = end
+    }
+    if alternative is .Some((threshold, layout)) {
+        let other = PreviewWindow { hidden: false, alternative: .None, ..window.clone() }
+        window.alternative = .Some(Box.new(Alternative {
+            threshold: integer(threshold)?.to_u64()
+            window: other.with(layout, .First, fresh)?
+        }))
+    }
+    window
+}

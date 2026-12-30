@@ -1,0 +1,171 @@
+/// fzf's src/algo/algo_test.go, row by row, plus the greedy limit.
+namespace bff.match
+
+priv const BOTH_WAYS: [bool; 2] = [false, true]
+
+/// The bonuses of the default scheme.
+priv const WHITE: i64 = 10
+priv const DELIMITER: i64 = 9
+
+@derive(Copy) priv enum Algo { Greedy, Optimal, Exact, Prefix, Suffix, Equal }
+
+priv struct Row { priv text: str, priv needle: str, priv want: Option<Match> }
+
+priv fn hit(text: str, needle: str, start: u64, end: u64, score: i64) -> Row {
+    Row { text: text.clone(), needle: needle.clone(), want: .Some(Match { start, end, score }) }
+}
+
+priv fn miss(text: str, needle: str) -> Row { Row { text: text.clone(), needle: needle.clone(), want: .None } }
+
+priv fn needle_of(text: str, fold_case: bool, strip_accents: bool) -> bff.query.Needle {
+    let scalars = bff.text.decode(text)
+    bff.query.Needle { text: if fold_case { bff.text.lower_all(scalars) } else { scalars }, fold_case, strip_accents }
+}
+
+priv fn run(algo: Algo, text: str, needle: bff.query.Needle, backward: bool) -> Option<Match> {
+    let line = Line.new(bff.text.decode(text), Scheme.of(.Default))
+    let search = Search { backward, trace: true }
+    match algo {
+        .Greedy => fuzzy_greedy(line, needle, search),
+        .Optimal => fuzzy(line, needle, search),
+        .Exact => exact(line, needle, search, false),
+        .Prefix => prefix(line, needle),
+        .Suffix => suffix(line, needle),
+        .Equal => equal(line, needle),
+    }
+}
+
+priv fn check_rows(algos: [Algo], fold_case: bool, strip_accents: bool, rows: [Row]) {
+    for row in rows {
+        for algo in algos {
+            for backward in BOTH_WAYS {
+                assert run(algo, row.text, needle_of(row.needle, fold_case, strip_accents), backward) == row.want
+            }
+        }
+    }
+}
+
+test "fuzzy match ignoring case" {
+    let rows = [
+        hit("fooBarbaz1", "oBZ", 2, 9, MATCH * 3 + CAMEL + GAP_START + GAP_EXTENSION * 3),
+        hit("foo bar baz", "fbb", 0, 9, MATCH * 3 + WHITE * FIRST_FACTOR + WHITE * 2 + 2 * GAP_START + 4 * GAP_EXTENSION),
+        hit("/AutomatorDocument.icns", "rdoc", 9, 13, MATCH * 4 + CAMEL + CONSECUTIVE * 2),
+        hit("/man1/zshcompctl.1", "zshc", 6, 10, MATCH * 4 + DELIMITER * FIRST_FACTOR + DELIMITER * 3),
+        hit("/.oh-my-zsh/cache", "zshc", 8, 13, MATCH * 4 + BOUNDARY * FIRST_FACTOR + BOUNDARY * 2 + GAP_START + DELIMITER),
+        hit(".vimrc", ".vimrc", 0, 6, MATCH * 6 + WHITE * (FIRST_FACTOR + 5)),
+        hit("/.vimrc", ".vimrc", 1, 7, MATCH * 6 + DELIMITER * (FIRST_FACTOR + 5)),
+        hit("a.vimrc", ".vimrc", 1, 7, MATCH * 6 + BOUNDARY * (FIRST_FACTOR + 5)),
+        hit("ab0123 456", "12356", 3, 10, MATCH * 5 + CONSECUTIVE * 3 + GAP_START + GAP_EXTENSION),
+        hit("abc123 456", "12356", 3, 10, MATCH * 5 + CAMEL * FIRST_FACTOR + CAMEL * 2 + CONSECUTIVE + GAP_START + GAP_EXTENSION),
+        hit("foo/bar/baz", "fbb", 0, 9, MATCH * 3 + WHITE * FIRST_FACTOR + DELIMITER * 2 + 2 * GAP_START + 4 * GAP_EXTENSION),
+        hit("fooBarBaz", "fbb", 0, 7, MATCH * 3 + WHITE * FIRST_FACTOR + CAMEL * 2 + 2 * GAP_START + 2 * GAP_EXTENSION),
+        hit("foo barbaz", "fbb", 0, 8, MATCH * 3 + WHITE * FIRST_FACTOR + WHITE + GAP_START * 2 + GAP_EXTENSION * 3),
+        hit("fooBar Baz", "foob", 0, 4, MATCH * 4 + WHITE * FIRST_FACTOR + WHITE * 3),
+        hit("xFoo-Bar Baz", "foo-b", 1, 6, MATCH * 5 + CAMEL * FIRST_FACTOR + CAMEL * 2 + NON_WORD + BOUNDARY),
+    ]
+    check_rows([.Greedy, .Optimal], true, false, rows)
+}
+
+test "fuzzy match respecting case" {
+    let rows = [
+        hit("fooBarbaz", "oBz", 2, 9, MATCH * 3 + CAMEL + GAP_START + GAP_EXTENSION * 3),
+        hit("Foo/Bar/Baz", "FBB", 0, 9, MATCH * 3 + WHITE * FIRST_FACTOR + DELIMITER * 2 + GAP_START * 2 + GAP_EXTENSION * 4),
+        hit("FooBarBaz", "FBB", 0, 7, MATCH * 3 + WHITE * FIRST_FACTOR + CAMEL * 2 + GAP_START * 2 + GAP_EXTENSION * 2),
+        hit("FooBar Baz", "FooB", 0, 4, MATCH * 4 + WHITE * FIRST_FACTOR + WHITE * 2 + std.num.max(CAMEL, WHITE)),
+        hit("foo-bar", "o-ba", 2, 6, MATCH * 4 + BOUNDARY * 3),
+        miss("fooBarbaz", "oBZ"),
+        miss("Foo Bar Baz", "fbb"),
+        miss("fooBarbaz", "fooBarbazz"),
+    ]
+    check_rows([.Greedy, .Optimal], false, false, rows)
+}
+
+test "greedy match from either end" {
+    let needle = needle_of("fb", true, false)
+    let forward = Match { start: 0, end: 4, score: MATCH * 2 + WHITE * FIRST_FACTOR + GAP_START + GAP_EXTENSION }
+    let backward = Match { start: 7, end: 9, score: MATCH * 2 + WHITE * FIRST_FACTOR + WHITE }
+    assert run(.Greedy, "foobar fb", needle, false) == .Some(forward)
+    assert run(.Greedy, "foobar fb", needle, true) == .Some(backward)
+}
+
+test "exact match" {
+    check_rows([.Exact], false, false, [miss("fooBarbaz", "oBA"), miss("fooBarbaz", "fooBarbazz")])
+    let rows = [
+        hit("fooBarbaz", "oBA", 2, 5, MATCH * 3 + CAMEL + CONSECUTIVE),
+        hit("/AutomatorDocument.icns", "rdoc", 9, 13, MATCH * 4 + CAMEL + CONSECUTIVE * 2),
+        hit("/man1/zshcompctl.1", "zshc", 6, 10, MATCH * 4 + DELIMITER * (FIRST_FACTOR + 3)),
+        hit("/.oh-my-zsh/cache", "zsh/c", 8, 13, MATCH * 5 + BOUNDARY * (FIRST_FACTOR + 3) + DELIMITER),
+    ]
+    check_rows([.Exact], true, false, rows)
+}
+
+test "exact match from either end" {
+    let needle = needle_of("oo", true, false)
+    let score = MATCH * 2 + CONSECUTIVE
+    assert run(.Exact, "foobar foob", needle, false) == .Some(Match { start: 1, end: 3, score })
+    assert run(.Exact, "foobar foob", needle, true) == .Some(Match { start: 8, end: 10, score })
+}
+
+test "prefix match" {
+    let score = MATCH * 3 + WHITE * FIRST_FACTOR + WHITE * 2
+    check_rows([.Prefix], false, false, [miss("fooBarbaz", "Foo")])
+    let rows = [
+        miss("fooBarBaz", "baz"),
+        hit("fooBarbaz", "Foo", 0, 3, score),
+        hit("foOBarBaZ", "foo", 0, 3, score),
+        hit("f-oBarbaz", "f-o", 0, 3, score),
+        hit(" fooBar", "foo", 1, 4, score),
+        hit(" fooBar", " fo", 0, 3, score),
+        miss("     fo", "foo"),
+    ]
+    check_rows([.Prefix], true, false, rows)
+}
+
+test "suffix match" {
+    check_rows([.Suffix], false, false, [miss("fooBarbaz", "Baz")])
+    let rows = [
+        miss("fooBarbaz", "Foo"),
+        hit("fooBarbaz", "baz", 6, 9, MATCH * 3 + CONSECUTIVE * 2),
+        hit("fooBarBaZ", "baz", 6, 9, (MATCH + CAMEL) * 3 + CAMEL * (FIRST_FACTOR - 1)),
+        hit("fooBarbaz ", "baz", 6, 9, MATCH * 3 + CONSECUTIVE * 2),
+        hit("fooBarbaz ", "baz ", 6, 10, MATCH * 4 + CONSECUTIVE * 2 + WHITE),
+    ]
+    check_rows([.Suffix], true, false, rows)
+}
+
+test "empty needle" {
+    check_rows([.Greedy, .Optimal, .Exact, .Prefix], false, false, [hit("foobar", "", 0, 0, 0)])
+    check_rows([.Suffix], false, false, [hit("foobar", "", 6, 6, 0)])
+}
+
+test "accents" {
+    let text = "Só Danço Samba"
+    check_rows([.Greedy, .Optimal, .Prefix, .Exact], true, true, [hit(text, "So", 0, 2, 62)])
+    check_rows([.Greedy, .Optimal], true, true, [hit(text, "sodc", 0, 7, 97)])
+    let all: [Algo; 6] = [.Greedy, .Optimal, .Prefix, .Suffix, .Exact, .Equal]
+    check_rows(all, true, true, [hit("Danço", "danco", 0, 5, 140)])
+}
+
+test "long lines" {
+    let x: Vec<u8> = Vec.filled(131070, 'x')
+    x[65535] = 'z'
+    let found = Match { start: 65535, end: 65537, score: MATCH * 2 + CONSECUTIVE }
+    assert run(.Optimal, std.text.from_utf8_lossy(x), needle_of("zx", false, false), false) == .Some(found)
+
+    let text = "x".repeat(30000)
+    text.push(" Minímal example")
+    assert run(.Greedy, text, needle_of("minim", true, true), true) == .Some(Match { start: 30001, end: 30006, score: 140 })
+}
+
+/// Greedy matching takes the first `a…b`; the optimal alignment is the word at the end.
+test "fuzzy match is greedy above the limit" {
+    let needle = needle_of("ab", true, false)
+    let fill = MAX_CELLS / 2 - "xaxb ab".len()
+    let text = "xaxb"
+    text.push("-".repeat(fill))
+    text.push(" ab")
+    let word = Match { start: fill + 5, end: fill + 7, score: MATCH * 2 + WHITE * (FIRST_FACTOR + 1) }
+    assert run(.Optimal, text, needle, false) == .Some(word)
+    text.push("-")
+    assert run(.Optimal, text, needle, false) == .Some(Match { start: 1, end: 4, score: MATCH * 2 + GAP_START })
+}

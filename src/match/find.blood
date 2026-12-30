@@ -1,0 +1,361 @@
+/// fzf's match functions. Each finds one occurrence of a needle in a line and scores it.
+namespace bff.match
+
+/// Above this many cells, or this many characters in the needle, fuzzy matching is greedy.
+pub const MAX_CELLS: u64 = 102400
+pub const MAX_NEEDLE: u64 = 1000
+
+/// Half open, in characters.
+@derive(Copy, Eq, Show)
+pub struct Match { pub start: u64, pub end: u64, pub score: i64 }
+
+@derive(Copy)
+pub struct Search {
+    /// Prefer the last of equally good matches.
+    pub backward: bool = false
+    /// Report where the best fuzzy match starts, not just where the first possible one does.
+    pub trace: bool = false
+    /// Always match greedily (`--algo=v1`).
+    pub greedy: bool = false
+}
+
+pub fn find(line: Line, needle: bff.query.Needle, kind: bff.query.Kind, search: Search) -> Option<Match> {
+    match kind {
+        .Fuzzy => if search.greedy { fuzzy_greedy(line, needle, search) } else { fuzzy(line, needle, search) },
+        .Exact => exact(line, needle, search, false),
+        .Boundary => exact(line, needle, search, true),
+        .Prefix => prefix(line, needle),
+        .Suffix => suffix(line, needle),
+        .Equal => equal(line, needle),
+    }
+}
+
+priv fn fold(c: u32, needle: bff.query.Needle) -> u32 {
+    let lower = if needle.fold_case { bff.text.lower(c) } else { c }
+    if needle.strip_accents { bff.text.strip_accent(lower) } else { lower }
+}
+
+priv fn folded(line: Line, needle: bff.query.Needle) -> Vec<u32> { [fold(c, needle) for c in line.text] }
+
+/// The optimal matcher ignores case only for upper case letters, not for `ǅ`, `Ⅷ` or `Ⓐ`.
+priv fn folded_letters(line: Line, needle: bff.query.Needle) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..line.text.len() {
+        let c = line.text[i]
+        if needle.fold_case && line.classes[i] == .Upper { c = bff.text.lower(c) }
+        out.push(if needle.strip_accents { bff.text.strip_accent(c) } else { c })
+    }
+    out
+}
+
+/// Scores the needle matched greedily within `start..end`.
+priv fn score_span(line: Line, needle: bff.query.Needle, start: u64, end: u64) -> i64 {
+    let score: i64 = 0
+    let matched: u64 = 0
+    let run: u64 = 0
+    let run_bonus: i64 = 0
+    let in_gap = false
+    for i in start..end {
+        if fold(line.text[i], needle) == needle.text[matched] {
+            let bonus = line.bonus(i)
+            if run == 0 {
+                run_bonus = bonus
+            } else {
+                if bonus >= BOUNDARY && bonus > run_bonus { run_bonus = bonus }
+                bonus = std.num.max(run_bonus, std.num.max(bonus, CONSECUTIVE))
+            }
+            score += MATCH + if matched == 0 { bonus * FIRST_FACTOR } else { bonus }
+            in_gap = false
+            run += 1
+            matched += 1
+        } else {
+            score += if in_gap { GAP_EXTENSION } else { GAP_START }
+            in_gap = true
+            run = 0
+        }
+    }
+    score
+}
+
+/// Whether character `i` of the line is character `k` of the needle, counted from the end if `backward`.
+priv fn pairs(line: Line, needle: bff.query.Needle, i: u64, k: u64, backward: bool) -> bool {
+    if backward { fold(line.text[line.text.len() - 1 - i], needle) == needle.text[needle.text.len() - 1 - k] } else { fold(line.text[i], needle) == needle.text[k] }
+}
+
+/// Takes the first occurrence, then drops what its beginning doesn't need. Linear time.
+pub fn fuzzy_greedy(line: Line, needle: bff.query.Needle, search: Search) -> Option<Match> {
+    let m = needle.text.len()
+    if m == 0 { return .Some(Match { start: 0, end: 0, score: 0 }) }
+    let n = line.text.len()
+    let matched: u64 = 0
+    let end: u64 = 0
+    while matched < m && end < n {
+        if pairs(line, needle, end, matched, search.backward) { matched += 1 }
+        end += 1
+    }
+    if matched < m { return .None }
+    let start = end
+    while matched > 0 {
+        start -= 1
+        if pairs(line, needle, start, matched - 1, search.backward) { matched -= 1 }
+    }
+    let (from, to) = if search.backward { (n - end, n - start) } else { (start, end) }
+    .Some(Match { start: from, end: to, score: score_span(line, needle, from, to) })
+}
+
+/// The characters of a greedy match.
+priv fn push_greedy(line: Line, needle: bff.query.Needle, found: Match, mut path: Vec<u64>) {
+    let matched: u64 = 0
+    for i in found.start..found.end {
+        if matched < needle.text.len() && fold(line.text[i], needle) == needle.text[matched] {
+            path.push(i)
+            matched += 1
+        }
+    }
+}
+
+/// The characters that a match highlights, in no particular order. `None` if there is no match.
+pub fn positions(line: Line, needle: bff.query.Needle, kind: bff.query.Kind, search: Search) -> Option<Vec<u64>> {
+    let path: Vec<u64> = []
+    if kind == .Fuzzy && !search.greedy {
+        let _: Match = fuzzy_path(line, needle, Search { trace: true, ..search }, mut path)?
+        return .Some(path)
+    }
+    let found: Match = find(line, needle, kind, search)?
+    if kind == .Fuzzy { push_greedy(line, needle, found, mut path) } else { for i in found.start..found.end { path.push(i) } }
+    .Some(path)
+}
+
+/// The first position at which each prefix of the needle is a subsequence of the text.
+priv fn first_positions(text: [u32], needle: [u32]) -> Option<Vec<u64>> {
+    let first: Vec<u64> = []
+    for i in 0..text.len() {
+        if first.len() < needle.len() && text[i] == needle[first.len()] { first.push(i) }
+    }
+    if first.len() == needle.len() { .Some(first) } else { .None }
+}
+
+/// The best score for each needle prefix (row) that ends at or before each character (column).
+priv struct Grid {
+    priv width: u64
+    priv first: Vec<u64>
+    priv scores: Vec<i64>
+    /// The length of the run of matches that ends at the cell.
+    priv runs: Vec<u64>
+}
+
+/// The best alignment, by dynamic programming.
+pub fn fuzzy(line: Line, needle: bff.query.Needle, search: Search) -> Option<Match> { fuzzy_path(line, needle, search, mut []) }
+
+/// `fuzzy`, adding the matched characters to `path` if `search.trace` is set.
+priv fn fuzzy_path(line: Line, needle: bff.query.Needle, search: Search, mut path: Vec<u64>) -> Option<Match> {
+    let m = needle.text.len()
+    let n = line.text.len()
+    if m == 0 { return .Some(Match { start: 0, end: 0, score: 0 }) }
+    if m > n { return .None }
+    if n * m > MAX_CELLS || m > MAX_NEEDLE {
+        let found: Match = fuzzy_greedy(line, needle, search)?
+        push_greedy(line, needle, found, mut path)
+        return .Some(found)
+    }
+
+    let text = folded_letters(line, needle)
+    let first: Vec<u64> = first_positions(text, needle.text)?
+    if m == 1 {
+        let found = best_character(line, text, needle.text[0], search)
+        path.push(found.start)
+        return .Some(found)
+    }
+
+    let last = n - 1
+    while text[last] != needle.text[m - 1] { last -= 1 }
+    let best = Match { start: first[0], end: 0, score: 0 }
+    let grid = Grid { width: n, first, scores: Vec.filled(n * m, 0i64), runs: Vec.filled(n * m, 0u64) }
+    fill_first_row(mut grid, line, text, needle.text[0])
+    for row in 1..m {
+        let in_gap = false
+        for i in grid.first[row]..=last {
+            let cell = row * n + i
+            // The cell to the left of the row's first one doesn't count.
+            let left = if i == grid.first[row] { 0i64 } else { grid.scores[cell - 1] }
+            let skip = left + if in_gap { GAP_EXTENSION } else { GAP_START }
+            let take: i64 = 0
+            if text[i] == needle.text[row] {
+                let diagonal = cell - n - 1
+                let run = grid.runs[diagonal] + 1
+                let bonus = line.bonus(i)
+                if run > 1 {
+                    let run_bonus = line.bonus(i + 1 - run)
+                    if bonus >= BOUNDARY && bonus > run_bonus {
+                        run = 1
+                    } else {
+                        bonus = std.num.max(run_bonus, std.num.max(bonus, CONSECUTIVE))
+                    }
+                }
+                take = grid.scores[diagonal] + MATCH
+                if take + bonus < skip {
+                    take += line.bonus(i)
+                    run = 0
+                } else {
+                    take += bonus
+                }
+                grid.runs[cell] = run
+            }
+            in_gap = take < skip
+            let score = std.num.max(std.num.max(take, skip), 0)
+            grid.scores[cell] = score
+            if row == m - 1 && (score > best.score || search.backward && score == best.score) {
+                best.end = i + 1
+                best.score = score
+            }
+        }
+    }
+    if search.trace { best.start = trace_back(grid, m, last, best.end - 1, mut path) }
+    .Some(best)
+}
+
+priv fn best_character(line: Line, text: [u32], wanted: u32, search: Search) -> Match {
+    let best = Match { start: 0, end: 0, score: 0 }
+    for i in 0..text.len() {
+        if text[i] != wanted { continue }
+        let bonus = line.bonus(i)
+        let score = MATCH + bonus * FIRST_FACTOR
+        if score > best.score || search.backward && score == best.score {
+            best = Match { start: i, end: i + 1, score }
+            // Good enough: a later one could score higher, but fzf stops here.
+            if !search.backward && bonus >= BOUNDARY { break }
+        }
+    }
+    best
+}
+
+priv fn fill_first_row(mut grid: Grid, line: Line, text: [u32], wanted: u32) {
+    let left: i64 = 0
+    let in_gap = false
+    for i in 0..text.len() {
+        if text[i] == wanted {
+            left = MATCH + line.bonus(i) * FIRST_FACTOR
+            grid.runs[i] = 1
+            in_gap = false
+        } else {
+            left = std.num.max(left + if in_gap { GAP_EXTENSION } else { GAP_START }, 0)
+            in_gap = true
+        }
+        grid.scores[i] = left
+    }
+}
+
+/// Walks back from the best cell to the character the needle's first one matched, which it returns.
+priv fn trace_back(grid: Grid, m: u64, last: u64, end: u64, mut path: Vec<u64>) -> u64 {
+    let row = m - 1
+    let i = end
+    let prefer_match = true
+    loop {
+        let cell = row * grid.width + i
+        let score = grid.scores[cell]
+        let diagonal = if row > 0 && i >= grid.first[row] { grid.scores[cell - grid.width - 1] } else { 0i64 }
+        let left = if i > grid.first[row] { grid.scores[cell - 1] } else { 0i64 }
+        let taken = score > diagonal && (score > left || score == left && prefer_match)
+        if taken { path.push(i) }
+        if taken && row == 0 { return i }
+        let below = cell + grid.width + 1
+        let continued = row + 1 < m && i < last && i + 1 >= grid.first[row + 1] && grid.runs[below] > 0
+        prefer_match = grid.runs[cell] > 1 || continued
+        if taken { row -= 1 }
+        i -= 1
+    }
+}
+
+priv fn matches_at(text: [u32], needle: [u32], at: u64) -> bool {
+    at + needle.len() <= text.len() && text[at..at + needle.len()].eq(needle)
+}
+
+/// Of all occurrences, takes one whose first character has the highest bonus.
+/// With `boundary`, only occurrences that are whole words count.
+pub fn exact(line: Line, needle: bff.query.Needle, search: Search, boundary: bool) -> Option<Match> {
+    let m = needle.text.len()
+    let n = line.text.len()
+    if m == 0 { return .Some(Match { start: 0, end: 0, score: 0 }) }
+    if m > n { return .None }
+    let text = folded(line, needle)
+    let best: Option<u64> = .None
+    let best_bonus: i64 = -1
+    for step in 0..=n - m {
+        let at = if search.backward { n - m - step } else { step }
+        if !matches_at(text, needle.text, at) || boundary && !is_word(line, at, at + m) { continue }
+        let bonus = start_bonus(line, at)
+        if bonus > best_bonus {
+            best = .Some(at)
+            best_bonus = bonus
+        }
+        if bonus >= BOUNDARY { break }
+    }
+    let start: u64 = best?
+    let end = start + m
+    let score = if boundary { score_word(line, start, end) } else { score_span(line, needle, start, end) }
+    .Some(Match { start, end, score })
+}
+
+/// The start of a line counts as following white space here, whatever the scheme.
+priv fn start_bonus(line: Line, at: u64) -> i64 { if at == 0 { line.white } else { line.bonus(at) } }
+
+priv fn is_word(line: Line, start: u64, end: u64) -> bool {
+    let n = line.text.len()
+    if start > 0 && line.classes[start - 1] > .Delimiter { return false }
+    end == n || line.classes[end] <= .Delimiter
+}
+
+/// Words next to an underscore rank below the others.
+priv fn score_word(line: Line, start: u64, end: u64) -> i64 {
+    let m = (end - start).to_i64()
+    let bonus = start_bonus(line, start)
+    let score = MATCH * m + line.white * (m + 1) + bonus
+    let penalty = bonus - BOUNDARY + 1
+    if start > 0 && line.text[start - 1] == '_' {
+        score -= penalty + 1
+        penalty = 1
+    }
+    if end < line.text.len() && line.text[end] == '_' { score -= penalty }
+    score
+}
+
+/// Where the text starts, ignoring leading space unless the needle asks for it.
+priv fn content_start(line: Line, needle: [u32]) -> u64 {
+    if bff.text.is_space(needle[0]) { 0 } else { bff.text.leading_spaces(line.text) }
+}
+
+priv fn content_end(line: Line, needle: [u32]) -> u64 {
+    let n = line.text.len()
+    if bff.text.is_space(needle[needle.len() - 1]) { n } else { n - bff.text.trailing_spaces(line.text) }
+}
+
+pub fn prefix(line: Line, needle: bff.query.Needle) -> Option<Match> {
+    let m = needle.text.len()
+    if m == 0 { return .Some(Match { start: 0, end: 0, score: 0 }) }
+    let start = content_start(line, needle.text)
+    if !matches_at(folded(line, needle), needle.text, start) { return .None }
+    .Some(Match { start, end: start + m, score: score_span(line, needle, start, start + m) })
+}
+
+pub fn suffix(line: Line, needle: bff.query.Needle) -> Option<Match> {
+    let m = needle.text.len()
+    if m == 0 {
+        let end = line.text.len() - bff.text.trailing_spaces(line.text)
+        return .Some(Match { start: end, end, score: 0 })
+    }
+    let end = content_end(line, needle.text)
+    if end < m || !matches_at(folded(line, needle), needle.text, end - m) { return .None }
+    .Some(Match { start: end - m, end, score: score_span(line, needle, end - m, end) })
+}
+
+pub fn equal(line: Line, needle: bff.query.Needle) -> Option<Match> {
+    let m = needle.text.len()
+    if m == 0 { return .None }
+    let start = content_start(line, needle.text)
+    let end = content_end(line, needle.text)
+    if start + m != end { return .None }
+    // Only here does fzf also strip the accents of a decomposed needle.
+    let wanted = if needle.strip_accents { bff.text.strip_accents(needle.text) } else { needle.text.clone() }
+    if !matches_at(folded(line, needle), wanted, start) { return .None }
+    .Some(Match { start, end, score: (MATCH + line.white) * m.to_i64() + line.white })
+}

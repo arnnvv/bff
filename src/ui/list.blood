@@ -1,0 +1,313 @@
+/// Which items the list shows, and moving through them.
+namespace bff.ui
+
+/// The item at a position of the list.
+pub fn State.item_at(s: State, mut session: bff.engine.Session, position: u64) -> Option<bff.engine.ItemId> {
+    if position >= s.count() { return .None }
+    if !s.o.raw { return session.at(s.view, position) }
+    .Some(.{ index: if s.o.tac { s.view.total - 1 - position } else { position } })
+}
+
+pub fn State.position_of(s: State, mut session: bff.engine.Session, id: bff.engine.ItemId) -> Option<u64> {
+    if !s.o.raw { return session.rank_of(s.view, id) }
+    if id.index >= s.view.total { return .None }
+    .Some(if s.o.tac { s.view.total - 1 - id.index } else { id.index })
+}
+
+pub fn State.current_item(s: State, mut session: bff.engine.Session) -> Option<bff.engine.ItemId> { s.item_at(mut session, s.cursor) }
+
+/// The text of an item, colours included.
+priv fn State.text_of(mut s: State, session: bff.engine.Session, id: bff.engine.ItemId) -> Styled {
+    if s.cache.lookup(id.index) is .Some(text) { return text.clone() }
+    let (bytes, matched) = session.display_matched(id)
+    let text = if s.o.ansi { let state = bff.ansi.State {}; Styled.parse(bytes, mut state) } else { Styled.plain(move bytes) }
+    text.matches = byte_ranges(text.text, matched)
+    // Only what is around the screen is worth keeping.
+    if s.cache.len() > 2000 { s.cache.clear() }
+    s.cache.insert(id.index, text.clone())
+    text
+}
+
+/// Items may take several lines.
+pub fn State.spans_lines(s: State) -> bool { s.multi_line() || s.o.wrap || s.o.gap > 0 }
+
+priv fn State.multi_line(s: State) -> bool { s.o.read0 && s.o.multi_line }
+
+pub fn wrap_sign(o: bff.cli.Options) -> str {
+    if o.wrap_sign is .Some(sign) { return sign.clone() }
+    if o.unicode { "↳ " } else { "> " }
+}
+
+priv fn State.breaking(s: State) -> Breaking {
+    let room = s.windows.list.width - s.pointer_width() - s.marker_width() - s.bar_width()
+    Breaking {
+        multi_line: s.multi_line()
+        columns: if s.o.wrap { std.num.max(room, 1).to_u64() } else { 0 }
+        sign_width: bff.ansi.width(std.bytes.of_str(wrap_sign(s.o)), 0, 1)
+        by_word: s.o.wrap_word
+        tabstop: s.o.tabstop
+    }
+}
+
+priv fn State.rows_of(s: State, text: [u8], limit: u64) -> Rows {
+    if !s.o.wrap && !s.multi_line() { return Rows { rows: [.{ from: 0, to: text.len }], more: false } }
+    break_rows(text, s.breaking(), limit)
+}
+
+/// Lines that the item at a position takes with its gap, and whether it needs more than `limit`.
+priv fn State.height_at(mut s: State, mut session: bff.engine.Session, position: u64, limit: u64) -> (u64, bool) {
+    if !s.o.wrap && !s.multi_line() { return (1 + s.o.gap, 1 + s.o.gap > limit) }
+    let .Some(id) = s.item_at(mut session, position) else { return (1, false) }
+    let text = s.text_of(session, id)
+    let rows = s.rows_of(text.text, std.num.max(limit, 1))
+    let lines = rows.rows.len() + s.o.gap
+    (lines, rows.more || lines > limit)
+}
+
+/// How many items fit with the current offset: those below it, and if there is room some above.
+priv fn State.items_that_fit(mut s: State, mut session: bff.engine.Session, lines: u64) -> u64 {
+    let count = s.count()
+    if !s.spans_lines() || count == 0 { return lines }
+    let page = Filling { lines, sum: 0, items: 0 }
+    let at = s.offset
+    while !page.is_full() && at < count {
+        s.add_to(mut page, mut session, at)
+        at += 1
+    }
+    at = s.offset
+    while !page.is_full() && at > 0 {
+        at -= 1
+        s.add_to(mut page, mut session, at)
+    }
+    page.items
+}
+
+/// Counts items until they fill the list.
+@derive(Copy)
+priv struct Filling { priv lines: u64, priv sum: u64, priv items: u64 }
+
+priv fn Filling.is_full(p: Filling) -> bool { p.sum >= p.lines }
+
+/// The last item counts only if it fits, unless it is the only one.
+priv fn State.add_to(mut s: State, mut page: Filling, mut session: bff.engine.Session, position: u64) {
+    let (height, more) = s.height_at(mut session, position, page.lines - page.sum)
+    page.sum += height
+    if !page.is_full() || page.items == 0 || !more { page.items += 1 }
+}
+
+/// Lines between the offset and the cursor, up to `limit`.
+priv fn State.lines_before(mut s: State, mut session: bff.engine.Session, offset: u64, limit: u64) -> u64 {
+    if !s.spans_lines() { return s.cursor - offset }
+    let sum: u64 = 0
+    for position in offset..s.cursor {
+        if sum >= limit { break }
+        sum += s.height_at(mut session, position, limit - sum).0
+    }
+    sum
+}
+
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// Moves the offset so that `margin` lines are visible around the cursor.
+priv fn State.keep_margin(mut s: State, mut session: bff.engine.Session, lines: u64, margin: u64, least: u64, most: u64) {
+    let height = if s.spans_lines() { s.height_at(mut session, s.cursor, lines).0 } else { 1 + s.o.gap }
+    // First up and then down, so that it can't go back and forth.
+    for up in [true, false] {
+        loop {
+            let before = s.lines_before(mut session, s.offset, lines)
+            let after = less(lines, before + height)
+            if before < margin && after < margin { break }
+            let old = s.offset
+            if up && before < margin { s.offset = std.num.max(least, less(old, 1)) }
+            if !up && after < margin { s.offset = std.num.min(most, old + 1) }
+            if s.offset == old { break }
+        }
+    }
+}
+
+/// Brings the cursor into the list and the offset to where the cursor is visible.
+pub fn State.settle(mut s: State, mut session: bff.engine.Session) { s.settle_with(mut session, s.o.scroll_off) }
+
+priv fn State.settle_with(mut s: State, mut session: bff.engine.Session, scroll_off: u64) {
+    let count = s.count()
+    let lines = s.list_rows()
+    s.offset = std.num.min(s.offset, count)
+    for _ in 0..lines {
+        let fitting = s.items_that_fit(mut session, lines)
+        s.cursor = std.num.min(s.cursor, less(count, 1))
+        let old = s.offset
+        let least = less(s.cursor + 1, fitting)
+        let most = std.num.min(less(count, fitting), s.cursor)
+        s.offset = std.num.max(std.num.min(s.offset, most), least)
+        if scroll_off > 0 { s.keep_margin(mut session, lines, std.num.min(lines / 2, scroll_off), least, std.num.max(most, least)) }
+        if s.offset == old { break }
+    }
+}
+
+/// Lines per item around the cursor.
+pub fn State.average_height(mut s: State, mut session: bff.engine.Session) -> u64 {
+    if !s.o.wrap && !s.multi_line() { return 1 }
+    let lines = s.list_rows()
+    let from = std.num.min(s.offset, less(s.count(), lines + 1))
+    let to = std.num.min(from + lines, s.count())
+    let sum: u64 = 0
+    for position in from..to { sum += s.height_at(mut session, position, lines).0 }
+    if to > from { sum / (to - from) } else { 1 }
+}
+
+/// First line and length of the scrollbar.
+priv fn State.measure_bar(mut s: State, mut session: bff.engine.Session) -> (i64, i64) {
+    let per_line = s.average_height(mut session)
+    let total = s.count()
+    let height = s.list_rows()
+    if height == 0 || total * per_line <= height { return (0, 0) }
+    let length = std.num.max(height * height / (total * per_line), 1)
+    let start = if total == height { 0 }
+        else { std.num.min(height - length, (height * per_line - length) * s.offset / (total * per_line - height)) }
+    (start.to_i64(), length.to_i64())
+}
+
+/// Works out what the list shows, for `render`.
+pub fn State.fill(mut s: State, mut session: bff.engine.Session) {
+    s.settle(mut session)
+    s.bar = s.measure_bar(mut session)
+    s.shown = []
+    let lines = s.list_rows()
+    let line: u64 = 0
+    let position = s.offset
+    while line < lines && position < s.count() {
+        let .Some(id) = s.item_at(mut session, position) else { break }
+        let row = s.row_for(mut session, id, position, line, lines - line)
+        line += row.parts.len() + s.o.gap
+        s.shown.push(move row)
+        position += 1
+    }
+}
+
+priv fn State.row_for(mut s: State, mut session: bff.engine.Session, id: bff.engine.ItemId, position: u64, line: u64, room: u64) -> Row {
+    let text = s.text_of(session, id)
+    let matches = !s.o.raw || session.rank_of(s.view, id) is .Some(_)
+    if !matches { text.matches = [] }
+    if s.palette.theme.get(.Nth).attributes != 0 && !s.is_whole_line() { text.fields = field_ranges(text.text, s.nth, s.o.delimiter) }
+    let rows = s.rows_of(text.text, if s.spans_lines() { room } else { 1 })
+    let row = Row {
+        id, position, parts: rows.rows, more: rows.more, cut_top: false, continued: false, line
+        selected: s.selected.lookup(id.index) is .Some(_), matches, text
+    }
+    // The list grows upwards, so what does not fit is the top.
+    if s.o.layout is .Default && row.more && position != s.cursor {
+        let all = s.rows_of(row.text.text, std.u64.MAX).rows
+        let from = all.len() - room
+        let last = all[from - 1]
+        row.continued = last.to == 0 || row.text.text[last.to - 1] != '\n'
+        row.parts = all[from..].to_vec()
+        row.cut_top = true
+    }
+    row
+}
+
+/// False if there is no such position.
+pub fn State.go_to(mut s: State, position: i64) -> bool {
+    s.cursor = std.num.max(std.num.min(position, s.count().to_i64() - 1), 0).to_u64()
+    s.cursor.to_i64() == position
+}
+
+/// Moves away from the prompt, or towards it if negative; in the other layouts the other way round.
+pub fn State.step(mut s: State, up: i64, cycle: bool) -> bool {
+    let to = s.cursor.to_i64() + if s.o.layout is .Default { up } else { -up }
+    let last = s.count().to_i64() - 1
+    if s.o.cycle && cycle {
+        if to > last && s.cursor.to_i64() == last { to = 0 }
+        else if to < 0 && s.cursor == 0 { to = last }
+    }
+    s.go_to(to)
+}
+
+/// The furthest offset that a page may scroll to without skipping lines.
+priv fn State.page_limit(mut s: State, mut session: bff.engine.Session, lines: u64, forward: bool) -> u64 {
+    let sum: u64 = 0
+    loop (at: u64 = s.offset) {
+        if at >= s.count() { break at }
+        sum += s.height_at(mut session, at, lines).0
+        if sum >= lines { break if !forward && sum > lines { at + 1 } else { at } }
+        if !forward && at == 0 { break 0 }
+        continue(if forward { at + 1 } else { at - 1 })
+    }
+}
+
+pub fn State.page(mut s: State, mut session: bff.engine.Session, up: bool, half: bool) {
+    let lines = s.list_rows()
+    let distance = std.num.max(if half { lines / 2 } else { less(lines, 1) }, 1).to_i64()
+    let forward = up == (s.o.layout is .Default)
+    let direction: i64 = if forward { 1 } else { -1 }
+    if !s.spans_lines() {
+        let _ = s.go_to(s.cursor.to_i64() + direction * distance)
+        return
+    }
+    s.settle(mut session)
+    let limit = s.page_limit(mut session, lines, forward)
+    for i in 0..distance {
+        let old = (s.cursor, s.offset)
+        let _ = s.go_to(old.0.to_i64() + direction)
+        s.settle(mut session)
+        if s.cursor == old.0 { break }
+        if i > 0 && (if forward { s.offset > limit } else { s.offset < limit }) {
+            s.cursor = old.0
+            s.offset = old.1
+            break
+        }
+    }
+}
+
+/// Scrolls the list by one line, moving the cursor only if it must.
+pub fn State.scroll_list(mut s: State, mut session: bff.engine.Session, up: bool) {
+    let forward = up == (s.o.layout is .Default)
+    let wanted = if forward { s.offset + 1 } else { less(s.offset, 1) }
+    let at_edge = !forward && s.offset == 0
+    s.offset = wanted
+    s.settle(mut session)
+    if s.offset == wanted && !at_edge { return }
+    s.offset = wanted
+    let _ = s.step(if up { 1 } else { -1 }, false)
+}
+
+pub fn State.center(mut s: State, mut session: bff.engine.Session) {
+    s.settle_with(mut session, std.num.max(s.windows.list.height, 0).to_u64())
+}
+
+// Selecting
+
+pub fn State.is_selected(s: State, id: bff.engine.ItemId) -> bool { s.selected.lookup(id.index) is .Some(_) }
+
+/// False if no more can be selected.
+pub fn State.select(mut s: State, id: bff.engine.ItemId) -> bool {
+    if s.is_selected(id) { return true }
+    if s.selected.len() >= s.o.multi { return false }
+    s.selections += 1
+    s.selected.insert(id.index, s.selections)
+    true
+}
+
+pub fn State.deselect(mut s: State, id: bff.engine.ItemId) {
+    let _ = s.selected.remove(id.index)
+    s.selections += 1
+}
+
+pub fn State.toggle(mut s: State, id: bff.engine.ItemId) -> bool {
+    if !s.is_selected(id) { return s.select(id) }
+    s.deselect(id)
+    true
+}
+
+pub fn State.clear_selection(mut s: State) {
+    s.selected.clear()
+    s.selections += 1
+}
+
+/// In the order they were selected.
+pub fn State.selection(s: State) -> Vec<bff.engine.ItemId> {
+    let pairs: Vec<(u64, u64)> = []
+    for (id, order) in s.selected.entries() { pairs.push((order, id)) }
+    pairs.sort_unstable()
+    [bff.engine.ItemId { index: pair.1 } for pair in pairs]
+}

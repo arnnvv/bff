@@ -1,0 +1,419 @@
+/// The match functions of `find.blood` for one line of a text with one byte per character.
+namespace bff.match
+
+/// Work space of one thread.
+pub struct Work {
+    /// Of one line: which bytes some row may match, 64 to a word.
+    pub union: Vec<u64>
+    /// By row: position, score and first bonus of the run at the row's last match, or -1 in a gap.
+    pub at: [i32; 32]
+    pub score: [i32; 32]
+    pub run_bonus: [i32; 32]
+    /// The grid of `fuzzy_traced`.
+    priv scores: Vec<i32>
+    priv runs: Vec<u32>
+    priv first: Vec<u64>
+    /// One field, between separators.
+    pub field: Vec<u8>
+}
+
+pub fn Work.new() -> Work {
+    Work { union: [], at: [0i32; 32], score: [0i32; 32], run_bonus: [0i32; 32], scores: [], runs: [], first: [], field: [] }
+}
+
+/// A line inside a text. The byte before it is the separator.
+@derive(Copy)
+pub struct Place { pub from: u64, pub to: u64 }
+
+pub fn find_bytes(p: Pattern, plan: Plan, mut w: Work, text: [u8], line: Place, trace: bool) -> Option<Match> {
+    match p.kind {
+        .Fuzzy => fuzzy_bytes(p, plan, mut w, text, line, trace),
+        .Exact => exact_bytes(p, plan, text, line, false),
+        .Boundary => exact_bytes(p, plan, text, line, true),
+        .Prefix => {
+            let from = content_from(p, plan.tables, text, line)
+            if !occurs_at(p, text, from, line.to) { return .None }
+            .Some(found(p, plan, text, line, from, from + p.text.len()))
+        },
+        .Suffix => {
+            let to = content_to(p, plan.tables, text, line)
+            if to < line.from + p.text.len() || !occurs_at(p, text, to - p.text.len(), to) { return .None }
+            .Some(found(p, plan, text, line, to - p.text.len(), to))
+        },
+        .Equal => {
+            let from = content_from(p, plan.tables, text, line)
+            let to = content_to(p, plan.tables, text, line)
+            if from + p.text.len() != to || !occurs_at(p, text, from, to) { return .None }
+            let m = p.text.len().to_i64()
+            .Some(Match { start: from - line.from, end: to - line.from, score: (MATCH + plan.tables.white.to_i64()) * m + plan.tables.white.to_i64() })
+        },
+    }
+}
+
+priv fn found(p: Pattern, plan: Plan, text: [u8], line: Place, from: u64, to: u64) -> Match {
+    Match { start: from - line.from, end: to - line.from, score: span_score(p, plan.tables, text, from, to) }
+}
+
+@overflow(wrap)
+priv fn occurs_at(p: Pattern, text: [u8], at: u64, limit: u64) -> bool {
+    let m = p.text.len()
+    if at + m > limit { return false }
+    let wanted = p.text.view_of()
+    let here = text[at..at + m]
+    for i in 0..m { if p.folded[here[i].to_u64()] != wanted[i] { return false } }
+    true
+}
+
+/// `score_span` of the reference.
+@overflow(wrap)
+priv fn span_score(p: Pattern, t: Tables, text: [u8], from: u64, to: u64) -> i64 {
+    let score: i32 = 0
+    let matched: u64 = 0
+    let run: u64 = 0
+    let run_bonus: i32 = 0
+    let in_gap = false
+    for i in from..to {
+        if matched < p.text.len() && p.folded[text[i].to_u64()] == p.text[matched] {
+            let bonus = t.at(text[i - 1], text[i])
+            if run == 0 { run_bonus = bonus } else {
+                if bonus >= 8 && bonus > run_bonus { run_bonus = bonus }
+                bonus = std.num.max(run_bonus, std.num.max(bonus, 4))
+            }
+            score += 16 + if matched == 0 { bonus * 2 } else { bonus }
+            in_gap = false
+            run += 1
+            matched += 1
+        } else {
+            score -= if in_gap { 1i32 } else { 3i32 }
+            in_gap = true
+            run = 0
+        }
+    }
+    score.to_i64()
+}
+
+priv fn content_from(p: Pattern, t: Tables, text: [u8], line: Place) -> u64 {
+    if t.is_white(p.text[0]) { return line.from }
+    let at = line.from
+    while at < line.to && t.is_white(text[at]) { at += 1 }
+    at
+}
+
+priv fn content_to(p: Pattern, t: Tables, text: [u8], line: Place) -> u64 {
+    if t.is_white(p.text[p.text.len() - 1]) { return line.to }
+    let at = line.to
+    while at > line.from && t.is_white(text[at - 1]) { at -= 1 }
+    at
+}
+
+/// Whether a class ends a word.
+priv fn ends_word(t: Tables, byte: u8) -> bool { t.class[byte.to_u64()] <= 16 }
+
+@overflow(wrap)
+priv fn exact_bytes(p: Pattern, plan: Plan, text: [u8], line: Place, boundary: bool) -> Option<Match> {
+    let t: view Tables = plan.tables
+    let m = p.text.len()
+    if line.to - line.from < m { return .None }
+    let best = std.u64.MAX
+    let best_bonus: i32 = -1
+    let places = line.to - line.from - m + 1
+    let c = p.text[0]
+    for step in 0..places {
+        let at = if plan.search.backward { line.to - m - step } else { line.from + step }
+        if p.folded[text[at].to_u64()] != c || !occurs_at(p, text, at, line.to) { continue }
+        if boundary && (at > line.from && !ends_word(t, text[at - 1]) || at + m < line.to && !ends_word(t, text[at + m])) { continue }
+        let bonus = start_bonus_at(t, text, line, at)
+        if bonus > best_bonus {
+            best = at
+            best_bonus = bonus
+        }
+        if bonus >= 8 { break }
+    }
+    if best == std.u64.MAX { return .None }
+    if !boundary { return .Some(found(p, plan, text, line, best, best + m)) }
+    .Some(Match { start: best - line.from, end: best + m - line.from, score: word_score(t, text, line, best, m).to_i64() })
+}
+
+/// The start of a line counts as following white space here, whatever the scheme.
+priv fn start_bonus_at(t: Tables, text: [u8], line: Place, at: u64) -> i32 { if at == line.from { t.white } else { t.at(text[at - 1], text[at]) } }
+
+/// `score_word` of the reference.
+priv fn word_score(t: Tables, text: [u8], line: Place, at: u64, m: u64) -> i32 {
+    let bonus = start_bonus_at(t, text, line, at)
+    let score = 16 * m.to_i32() + t.white * (m.to_i32() + 1) + bonus
+    let penalty = bonus - 8 + 1
+    if at > line.from && text[at - 1] == '_' {
+        score -= penalty + 1
+        penalty = 1
+    }
+    if at + m < line.to && text[at + m] == '_' { score -= penalty }
+    score
+}
+
+priv fn fuzzy_bytes(p: Pattern, plan: Plan, mut w: Work, text: [u8], line: Place, trace: bool) -> Option<Match> {
+    let m = p.text.len()
+    let n = line.to - line.from
+    if m > n { return .None }
+    if plan.search.greedy || n * m > MAX_CELLS || m > MAX_NEEDLE { return greedy_bytes(p, plan, text, line) }
+    if trace || m > MAX_ROWS { return fuzzy_traced(p, plan, mut w, text, line) }
+    mark_union(p, text, line, mut w.union)
+    let (score, end) = score_marked(p, plan, mut w, text, line.from, 0, n)
+    if score == 0 { return .None }
+    .Some(Match { start: if m == 1 { end - 1 } else if plan.needs_start { first_of(p, text, line) } else { 0 }, end, score: score.to_i64() })
+}
+
+/// Where the first character of the needle is first.
+priv fn first_of(p: Pattern, text: [u8], line: Place) -> u64 {
+    let at = line.from
+    while p.folded[text[at].to_u64()] != p.text[0] { at += 1 }
+    at - line.from
+}
+
+/// The bytes of a line that any row can match.
+@overflow(wrap)
+priv fn mark_union(p: Pattern, text: [u8], line: Place, mut union: Vec<u64>) {
+    let n = line.to - line.from
+    let words = n / 64 + 1
+    union.clear()
+    union.reserve(words)
+    let letters = std.num.min(p.letters, 32)
+    let distinct = std.num.min(p.distinct, 32)
+    for i in 0..words {
+        // The padding after the text makes this safe.
+        let v = std.simd.u8x64.load(text, line.from + i * 64)
+        let low = v | 32u8
+        let u: u64 = 0
+        for d in 0..letters { u |= (low == p.bytes[d]).bitmask() }
+        for d in letters..distinct { u |= (v == p.bytes[d]).bitmask() }
+        union.push(u)
+    }
+}
+
+/// The score and the end of the best alignment in the line at `a..b` of the segment that starts at `at`, or a
+/// score of 0 if there is none. Visits the marked positions from left to right and keeps one match per row. Rows
+/// go from last to first, so that the row before still holds its latest match before this position.
+@inline(always) @overflow(wrap)
+priv fn score_marked(p: Pattern, plan: Plan, mut w: Work, text: [u8], at: u64, a: u64, b: u64) -> (i32, u64) {
+    let marks = w.union.view_of()
+    score_rows(p, plan.tables, plan.search.backward, marks, mut w.at, mut w.score, mut w.run_bonus, text, at, a, b)
+}
+
+@inline(always) @overflow(wrap)
+pub fn score_rows(p: Pattern, t: Tables, backward: bool, marks: [u64], mut ats: [i32; 32], mut scores: [i32; 32], mut run_bonuses: [i32; 32], text: [u8], at: u64, a: u64, b: u64) -> (i32, u64) {
+    let active: u32 = 0
+    let last = (p.rows - 1).to_u32()
+    let best: i32 = 0
+    let best_at: u64 = 0
+    let word = a >> 6
+    let bits = marks[word] & (std.u64.MAX << (a & 63))
+    let last_word = b >> 6
+    loop {
+        if word == last_word { bits &= (1u64 << (b & 63)) - 1 }
+        while bits != 0 {
+            let q = word * 64 + bits.trailing_zeros()
+            bits &= bits - 1
+            let c = text[at + q]
+            let rows = p.rows_of[c.to_u64()] & ((active << 1) | 1)
+            if rows == 0 { continue }
+            let bonus = t.at(text[at + q - 1], c)
+            let j = q.to_i32()
+            while rows != 0 {
+                let row = 31 - rows.leading_zeros()
+                rows ^= 1u32 << row
+                let i = (row & 31).to_u64()
+                if row == 0 {
+                    ats[0] = j
+                    scores[0] = 16 + 2 * bonus
+                    run_bonuses[0] = bonus
+                    active |= 1
+                    if last == 0 && (scores[0] > best || backward && scores[0] == best) {
+                        best = scores[0]
+                        best_at = q
+                        // Good enough: a later one could score higher, but fzf stops here.
+                        if bonus >= 8 && !backward { return (best, best_at + 1 - a) }
+                    }
+                    continue
+                }
+                let before = i - 1
+                let gap = j - 1 - ats[before]
+                let run_bonus = run_bonuses[before]
+                let continues = gap == 0 && run_bonus >= 0 && !(bonus >= 8 && bonus > run_bonus)
+                let diagonal = std.num.max(scores[before] - gap - (if gap != 0 && run_bonus >= 0 { 2i32 } else { 0i32 }), 0)
+                let score = diagonal + 16 + if continues { std.num.max(std.num.max(bonus, run_bonus), 4) } else { bonus }
+                let new_run_bonus = if continues { run_bonus } else { bonus }
+                // A match that loses continues the gap; a gap costs more at its start only after a match that won.
+                let skip: i32 = if (active >> row) & 1 != 0 { scores[i] - (j - ats[i]) - (if run_bonuses[i] >= 0 { 2i32 } else { 0i32 }) } else { -1 }
+                if score < skip {
+                    score = skip
+                    new_run_bonus = -1
+                }
+                ats[i] = j
+                scores[i] = score
+                run_bonuses[i] = new_run_bonus
+                active |= 1u32 << row
+                if row == last && (score > best || backward && score == best) {
+                    best = score
+                    best_at = q
+                }
+            }
+        }
+        if word == last_word { break }
+        word += 1
+        bits = marks[word]
+    }
+    (best, best_at + 1 - a)
+}
+
+/// `fuzzy_greedy` of the reference.
+@overflow(wrap)
+priv fn greedy_bytes(p: Pattern, plan: Plan, text: [u8], line: Place) -> Option<Match> {
+    let m = p.text.len()
+    let from = line.from
+    let to = line.to
+    let matched: u64 = 0
+    if plan.search.backward {
+        let at = to
+        while matched < m && at > from {
+            at -= 1
+            if p.folded[text[at].to_u64()] == p.text[m - 1 - matched] { matched += 1 }
+        }
+        if matched < m { return .None }
+        from = at
+        matched = 0
+        while matched < m {
+            if p.folded[text[at].to_u64()] == p.text[matched] { matched += 1 }
+            at += 1
+        }
+        to = at
+    } else {
+        let at = from
+        while matched < m && at < to {
+            if p.folded[text[at].to_u64()] == p.text[matched] { matched += 1 }
+            at += 1
+        }
+        if matched < m { return .None }
+        to = at
+        while matched > 0 {
+            at -= 1
+            if p.folded[text[at].to_u64()] == p.text[matched - 1] { matched -= 1 }
+        }
+        from = at
+    }
+    .Some(found(p, plan, text, line, from, to))
+}
+
+/// `fuzzy` of the reference with `trace`, over the columns from the first possible match to the last one.
+@overflow(wrap)
+priv fn fuzzy_traced(p: Pattern, plan: Plan, mut w: Work, text: [u8], line: Place) -> Option<Match> {
+    let t: view Tables = plan.tables
+    let m = p.text.len()
+    let here = text[line.from - 1..line.to]
+    // Column i of the line is here[i + 1].
+    let n = here.len() - 1
+    w.first.clear()
+    let last: u64 = 0
+    for i in 0..n {
+        let c = p.folded[here[i + 1].to_u64()]
+        if w.first.len() < m && c == p.text[w.first.len()] { w.first.push(i) }
+        if c == p.text[m - 1] { last = i }
+    }
+    if w.first.len() < m { return .None }
+    let base = w.first[0]
+    if m == 1 { return .Some(best_byte(p, plan, here)) }
+    let width = last - base + 1
+    w.scores.clear()
+    w.runs.clear()
+    for _ in 0..width * m {
+        w.scores.push(0)
+        w.runs.push(0)
+    }
+    let left: i32 = 0
+    let in_gap = false
+    for i in 0..width {
+        let c = here[base + i + 1]
+        if p.folded[c.to_u64()] == p.text[0] {
+            left = 16 + 2 * t.at(here[base + i], c)
+            w.runs[i] = 1
+            in_gap = false
+        } else {
+            left = std.num.max(left - (if in_gap { 1i32 } else { 3i32 }), 0)
+            in_gap = true
+        }
+        w.scores[i] = left
+    }
+    let best: i32 = 0
+    let best_at: u64 = 0
+    for row in 1..m {
+        in_gap = false
+        left = 0
+        for i in w.first[row] - base..width {
+            let cell = row * width + i
+            let c = here[base + i + 1]
+            let skip = left - (if in_gap { 1i32 } else { 3i32 })
+            let take: i32 = 0
+            if p.folded[c.to_u64()] == p.text[row] {
+                let run = w.runs[cell - width - 1] + 1
+                let own = t.at(here[base + i], c)
+                let bonus = own
+                if run > 1 {
+                    let start = base + i + 1 - run.to_u64()
+                    let run_bonus = t.at(here[start], here[start + 1])
+                    if bonus >= 8 && bonus > run_bonus { run = 1 } else { bonus = std.num.max(run_bonus, std.num.max(bonus, 4)) }
+                }
+                take = w.scores[cell - width - 1] + 16
+                if take + bonus < skip {
+                    take += own
+                    run = 0
+                } else {
+                    take += bonus
+                }
+                w.runs[cell] = run
+            }
+            in_gap = take < skip
+            left = std.num.max(std.num.max(take, skip), 0)
+            w.scores[cell] = left
+            if row == m - 1 && (left > best || plan.search.backward && left == best) {
+                best = left
+                best_at = i
+            }
+        }
+    }
+    let start = base + trace_columns(w, width, m, best_at, base)
+    .Some(Match { start, end: base + best_at + 1, score: best.to_i64() })
+}
+
+/// `trace_back` of the reference, without the path.
+@overflow(wrap)
+priv fn trace_columns(w: Work, width: u64, m: u64, end: u64, base: u64) -> u64 {
+    let row = m - 1
+    let i = end
+    let prefer_match = true
+    loop {
+        let cell = row * width + i
+        let score = w.scores[cell]
+        let first = w.first[row] - base
+        let diagonal: i32 = if row > 0 && i >= first { w.scores[cell - width - 1] } else { 0 }
+        let left: i32 = if i > first { w.scores[cell - 1] } else { 0 }
+        let taken = score > diagonal && (score > left || score == left && prefer_match)
+        if taken && row == 0 { return i }
+        let continued = row + 1 < m && i + 1 < width && i + 1 >= w.first[row + 1] - base && w.runs[cell + width + 1] > 0
+        prefer_match = w.runs[cell] > 1 || continued
+        if taken { row -= 1 }
+        i -= 1
+    }
+}
+
+/// `best_character` of the reference; `here` starts one byte before the line.
+priv fn best_byte(p: Pattern, plan: Plan, here: [u8]) -> Match {
+    let best = Match { start: 0, end: 0, score: 0 }
+    for i in 1..here.len() {
+        if p.folded[here[i].to_u64()] != p.text[0] { continue }
+        let bonus = plan.tables.at(here[i - 1], here[i])
+        let score = (16 + 2 * bonus).to_i64()
+        if score > best.score || plan.search.backward && score == best.score {
+            best = Match { start: i - 1, end: i, score }
+            if !plan.search.backward && bonus >= 8 { break }
+        }
+    }
+    best
+}

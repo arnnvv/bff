@@ -1,0 +1,76 @@
+/// The best matches seen so far.
+namespace bff.match
+
+/// Smaller is better: first by `key`, then by `order`, which is the place in the input, or its mirror
+/// image with `--tac`.
+@derive(Copy, Eq, Ord, Show)
+pub struct Hit { pub key: u64, pub order: u64 }
+
+/// How many matches are ranked before anybody asks for more.
+pub const KEPT: u64 = 256
+
+/// A heap of at most `limit` hits with the worst one first, or a plain list if there is no limit.
+pub struct Top { pub hits: Vec<Hit>, pub limit: u64 }
+
+pub fn Top.new(limit: u64) -> Top { Top { hits: [], limit } }
+
+/// Whether everything is kept, in no order.
+@inline(always)
+pub fn Top.keeps_all(t: Top) -> bool { t.limit == std.u64.MAX }
+
+pub fn Top.push(mut t: Top, hit: Hit) {
+    if t.keeps_all() {
+        t.hits.push(hit)
+        return
+    }
+    if t.hits.len() < t.limit {
+        t.hits.push(hit)
+        let at = t.hits.len() - 1
+        while at > 0 && t.hits[(at - 1) / 2] < hit {
+            t.hits[at] = t.hits[(at - 1) / 2]
+            at = (at - 1) / 2
+        }
+        t.hits[at] = hit
+        return
+    }
+    if hit >= t.hits[0] { return }
+    let at: u64 = 0
+    loop {
+        let child = 2 * at + 1
+        if child >= t.hits.len() { break }
+        if child + 1 < t.hits.len() && t.hits[child + 1] > t.hits[child] { child += 1 }
+        if t.hits[child] <= hit { break }
+        t.hits[at] = t.hits[child]
+        at = child
+    }
+    t.hits[at] = hit
+}
+
+pub fn Top.merge(mut t: Top, other: Top) { for hit in other.hits { t.push(hit) } }
+
+/// All hits, best first.
+pub fn Top.sorted(t: Top) -> Vec<Hit> {
+    let hits = t.hits.clone()
+    hits.sort_unstable()
+    hits
+}
+
+/// What was found in some chunks.
+pub struct Tally { pub matched: u64, pub top: Top }
+
+pub fn Tally.new(limit: u64) -> Tally { Tally { matched: 0, top: Top.new(limit) } }
+
+pub fn Tally.merge(mut t: Tally, other: Tally) {
+    t.matched += other.matched
+    t.top.merge(other.top)
+}
+
+/// Whether `push` would keep this hit.
+pub fn Top.takes(t: Top, hit: Hit) -> bool { t.hits.len() < t.limit || hit < t.hits[0] }
+
+/// Keys from here on can't get in with an order of `best_order` or more, unless this is the largest number.
+pub fn Top.key_limit(t: Top, best_order: u64, other_limit: u64) -> u64 {
+    if t.hits.len() < t.limit { return other_limit }
+    let worst = t.hits[0]
+    std.num.min(other_limit, if best_order > worst.order { worst.key } else { worst.key.saturating_add(1) })
+}

@@ -1,0 +1,92 @@
+/// Unicode normalization forms C and D (UAX #15), for queries.
+namespace bff.text
+
+priv const HANGUL_S: u32 = 0xAC00
+priv const HANGUL_L: u32 = 0x1100
+priv const HANGUL_V: u32 = 0x1161
+/// One before the first trailing consonant: index 0 means "none".
+priv const HANGUL_T: u32 = 0x11A7
+priv const L_COUNT: u32 = 19
+priv const V_COUNT: u32 = 21
+priv const T_COUNT: u32 = 28
+priv const S_COUNT: u32 = 11172
+
+priv fn mark_class(c: u32) -> u8 { run_value(MARK_RUNS, c) }
+
+priv fn push_decomposed(mut out: Vec<u32>, c: u32) {
+    if c >= HANGUL_S && c < HANGUL_S + S_COUNT {
+        let s = c - HANGUL_S
+        out.push(HANGUL_L + s / (V_COUNT * T_COUNT))
+        out.push(HANGUL_V + s / T_COUNT % V_COUNT)
+        if s % T_COUNT != 0 { out.push(HANGUL_T + s % T_COUNT) }
+        return
+    }
+    let i = PAIRS.partition_point { row => row.0 < c }
+    if i == PAIRS.len() || PAIRS[i].0 != c {
+        out.push(c)
+        return
+    }
+    let (_, first, second, _) = PAIRS[i]
+    push_decomposed(mut out, first)
+    if second != 0 { out.push(second) }
+}
+
+pub fn nfd(text: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text { push_decomposed(mut out, c) }
+    // Marks sort by class within each run; an insertion sort keeps equal classes in order.
+    for i in 1..out.len() {
+        let c = out[i]
+        let class = mark_class(c)
+        let at = i
+        while class != 0 && at > 0 && mark_class(out[at - 1]) > class {
+            out[at] = out[at - 1]
+            at -= 1
+        }
+        out[at] = c
+    }
+    out
+}
+
+/// The most marks (scalars that combine with an earlier one) in a row.
+pub fn longest_mark_run(text: [u32]) -> u64 {
+    let longest: u64 = 0
+    let run: u64 = 0
+    for c in text {
+        run = if mark_class(c) == 0 { 0 } else { run + 1 }
+        longest = std.num.max(longest, run)
+    }
+    longest
+}
+
+priv fn compose(a: u32, b: u32) -> Option<u32> {
+    if a >= HANGUL_L && a < HANGUL_L + L_COUNT && b >= HANGUL_V && b < HANGUL_V + V_COUNT {
+        return .Some(HANGUL_S + ((a - HANGUL_L) * V_COUNT + b - HANGUL_V) * T_COUNT)
+    }
+    let is_lv = a >= HANGUL_S && a < HANGUL_S + S_COUNT && (a - HANGUL_S) % T_COUNT == 0
+    if is_lv && b > HANGUL_T && b < HANGUL_T + T_COUNT { return .Some(a + b - HANGUL_T) }
+    for (c, first, second, composes) in PAIRS {
+        if composes && first == a && second == b { return .Some(c) }
+    }
+    .None
+}
+
+pub fn nfc(text: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let starter: Option<u64> = .None
+    let previous: u8 = 0
+    for c in nfd(text) {
+        let class = mark_class(c)
+        if starter is .Some(at) {
+            let blocked = at + 1 < out.len() && previous >= class
+            if !blocked && compose(out[at], c) is .Some(joined) {
+                out[at] = joined
+                continue
+            }
+        }
+        if class == 0 { starter = .Some(out.len()) }
+        previous = class
+        out.push(c)
+    }
+    out
+}

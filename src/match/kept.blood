@@ -1,0 +1,62 @@
+/// Notes which lines matched, for whoever wants to search only those the next time.
+namespace bff.match
+
+pub struct Kept {
+    /// Numbers of the matching lines, rising. May hold some lines that don't match, but lacks none that does.
+    pub lines: Vec<u64>
+    /// Where they are in the text, `from << 32 | to` without the separator. Empty if that isn't known.
+    pub places: Vec<u64>
+    /// False if nobody asked, or if there are too many to be worth it.
+    pub is_on: bool
+    priv most: u64
+}
+
+pub fn Kept.new() -> Kept { Kept { lines: [], places: [], is_on: false, most: 0 } }
+
+/// Starts over. Gives up when there are more than `most` lines; with 0 nothing is noted.
+pub fn Kept.start(mut k: Kept, most: u64) {
+    k.lines.clear()
+    k.places.clear()
+    k.most = most
+    k.is_on = most > 0
+}
+
+fn Kept.stop(mut k: Kept) { k.is_on = false }
+
+/// `place` is as in `places`, or 0 if it isn't known.
+pub fn Kept.push(mut k: Kept, index: u64, place: u64) {
+    if !k.is_on { return }
+    if k.lines.len() >= k.most {
+        k.is_on = false
+        return
+    }
+    k.lines.push(index)
+    if place > 0 { k.places.push(place) }
+}
+
+/// Notes the lines of a segment whose separators are in `hits`. The first line has number `first`, and starts at `at`, or
+/// at an unknown place if that is 0.
+@overflow(wrap)
+fn Kept.take(mut k: Kept, ends: [u64], hits: [u64], words: u64, first: u64, count: u64, at: u64) {
+    if !k.is_on || count == 0 { return }
+    if k.lines.len() + count > k.most {
+        k.is_on = false
+        return
+    }
+    let index = first
+    let line_from: u64 = 0
+    for w in 0..words {
+        let left = hits[w]
+        while left != 0 {
+            let low = left & (0 - left)
+            left ^= low
+            let before = ends[w] & (low - 1)
+            k.lines.push(index + before.popcount())
+            if at == 0 { continue }
+            let from = if before != 0 { w * 64 + 64 - before.leading_zeros() } else { line_from }
+            k.places.push((at + from) << 32 | at + w * 64 + low.trailing_zeros())
+        }
+        if ends[w] != 0 { line_from = w * 64 + 64 - ends[w].leading_zeros() }
+        index += ends[w].popcount()
+    }
+}

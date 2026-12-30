@@ -1,0 +1,73 @@
+/// Some of fzf's test/test_filter.rb, and the option grammar.
+namespace bff.filter
+
+priv fn streamed(input: [u8], arguments: [str]) -> Vec<u8> needs { std.os.Libc, std.tasks.Tasks, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { bff.cli.Usage, std.sys.IoError, std.os.Errno } {
+    let options = bff.cli.parse([std.bytes.Bytes.from_vec(std.bytes.of_str(a)) for a in arguments])?
+    let query: Vec<u8> = options.filter.clone() ?? []
+    let (from, to) = std.os.unix_pair()?
+    std.os.write_all(to, input) ?? ()
+    std.os.close_quiet(move to)
+    std.sys.Stdio.Capture.clear_stdout()
+    let found = try stream(from.borrow(), query, options)
+    std.os.close_quiet(move from)
+    assert found? == !std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    std.sys.Stdio.Capture.stdout_bytes()
+}
+
+priv fn filter(input: str, arguments: [str]) -> str needs { std.os.Libc, std.tasks.Tasks, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { bff.cli.Usage, std.sys.IoError, std.os.Errno, std.Malformed } {
+    std.text.from_utf8(streamed(std.bytes.of_str(input), arguments)?)?
+}
+
+test "sorting" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let input = "abz\nab\nzab\n"
+        assert filter(input, ["-fab"])? == "ab\nabz\nzab\n"
+        assert filter(input, ["-fab", "--no-sort"])? == input
+        assert filter(input, ["-fab", "--no-sort", "--tac"])? == "zab\nab\nabz\n"
+        assert filter(input, ["--filter="])? == input
+        assert filter(input, ["-f", "", "--tail", "2"])? == "ab\nzab\n"
+    }
+}
+
+test "records" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        assert filter("a\nb\0ab", ["--read0", "-fb", "--print0"])? == "a\nb\0ab\0"
+        assert filter("a\n\nb", ["-f!x"])? == "a\n\nb\n"
+        assert filter("a", ["-fa", "--print-query"])? == "a\na\n"
+    }
+}
+
+test "fields" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        assert filter("foo,bar,baz", ["-d,", "-fbar$$", "-n2"])? == "foo,bar,baz\n"
+        let input = "hello world \nbyebye"
+        assert filter(input, ["-f^he hehe", "-n", "2..", "--with-nth", "2,1,1"])? == "hello world \n"
+        assert filter(input, ["-f^he he.he.", "-n2..", "--with-nth={2} {1}. {1}."])? == "hello world \n"
+        // A whole-line field alone is no field at all, so the indent counts.
+        assert filter(" x\nx/", ["--nth=..", "--scheme=path", "-fx"])? == "x/\n x\n"
+    }
+}
+
+test "wrong options" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let wrong = ["--nth=0", "--tiebreak=foo", "--tiebreak=index,length", "--scheme=x", "--algo=v3", "--tail=0", "--tac=1", "--filter", "x"]
+        for option in wrong {
+            let output: Option<str> = try filter("a", [option.clone()])
+            assert output is .None
+        }
+    }
+}
+
+test "what is printed" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        // Bytes that aren't UTF-8 stay as they are.
+        assert streamed(b"b\xffa\n", ["-fa"])? == b"b\xffa\n".to_vec()
+        assert streamed(b"\x1b[31mb\x1b[0mx\nc\n", ["-fbx", "--ansi"])? == b"bx\n".to_vec()
+        assert streamed(b"a b\nc b\n", ["-fb", "--accept-nth", "{n}:{2}", "--header-lines=1"])? == b"1:b\n".to_vec()
+        assert streamed(b"a,b ,c\n", ["-fb", "--accept-nth", "2", "-d,"])? == b"b \n".to_vec()
+        assert streamed(b"a\nb\nc\nd\n", ["-f", "", "--tail", "2", "--tac"])? == b"d\nc\n".to_vec()
+        assert streamed(b"abz\nab\n", ["-fab", "--no-sort"])? == b"abz\nab\n".to_vec()
+        // No criterion says anything about it, and it still counts.
+        assert streamed(b"\n", ["-f!_ | /", "--tiebreak=pathname,chunk,begin", "--tac"])? == b"\n".to_vec()
+    }
+}

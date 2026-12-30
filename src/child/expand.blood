@@ -1,0 +1,300 @@
+/// Filling in `{}`, `{q}`, `{+f1}` and the other placeholders of a command.
+namespace bff.child
+
+/// One item, with colour codes already removed under `--ansi`.
+@derive(Eq, Show)
+pub struct Item {
+    pub text: Vec<u8>
+    /// `None` for the stand-in used when a command runs without a match.
+    pub index: Option<u64>
+}
+
+/// What placeholders can refer to.
+pub struct Context {
+    pub current: Option<Item> = .None
+    /// The selection in order, or the current item if nothing is selected.
+    pub selected: Vec<Item> = []
+    /// Only needed if `needs(template).matched`.
+    pub matched: Vec<Item> = []
+    pub query: Vec<u8> = []
+    pub prompt: Vec<u8> = []
+    /// Name of the last action, as in `$FZF_ACTION`.
+    pub action: str = ""
+    /// `--print0`: `f` placeholders separate items with NUL.
+    pub print0: bool = false
+    /// Every item placeholder means the selection, as in `execute-multi`.
+    pub force_plus: bool = false
+}
+
+/// A command for the shell. `files` must be deleted once it has run; `Runner` and `run_foreground` do.
+pub struct Command { pub text: Vec<u8>, pub files: Vec<str> }
+
+@derive(Copy, Eq, Show)
+pub struct Needs {
+    /// Has any placeholder at all.
+    pub any: bool
+    /// Uses `{+}`.
+    pub selection: bool
+    /// Uses `{*}`: fill `Context.matched`.
+    pub matched: bool
+    /// Uses `{q}` or `{fzf:...}`, so a preview must be refreshed when the query changes.
+    pub query: bool
+}
+
+@derive(Copy)
+priv struct Flags {
+    priv selection: bool = false
+    priv matched: bool = false
+    priv keep_space: bool = false
+    priv index: bool = false
+    priv file: bool = false
+    priv raw: bool = false
+}
+
+priv enum Slot {
+    Escaped
+    Query
+    QueryFields { ranges: Vec<u8> }
+    Action
+    Prompt
+    /// Empty `ranges` mean the whole item.
+    Item { flags: Flags, ranges: Vec<u8> }
+}
+
+/// A placeholder found at `template[start..end]`.
+priv struct Found { priv start: u64, priv end: u64, priv slot: Slot }
+
+/// The placeholder that starts exactly at `at`, where `template[at]` is `{`:
+/// `{[+*sfr]*[0-9,-.]*}`, `{q(:s?[0-9,-.]+)?}`, `{fzf:query|action|prompt}`, or `{[+*]?` with `n` and
+/// optionally `f` and `r` `}`.
+priv fn slot_at(template: [u8], at: u64) -> Option<(u64, Slot)> {
+    let close = std.bytes.find_byte(template, at, template.len(), '}')
+    if close == template.len() { return .None }
+    let body: [u8] = template[at + 1..close]
+    let slot: Slot = if std.bytes.eq(body, b"q") || std.bytes.eq(body, b"fzf:query") {
+        .Query
+    } else if std.bytes.eq(body, b"fzf:action") {
+        .Action
+    } else if std.bytes.eq(body, b"fzf:prompt") {
+        .Prompt
+    } else if body.starts_with(b"q:") {
+        let digits = if body.starts_with(b"q:s") { 3u64 } else { 2u64 }
+        if digits == body.len() || !body[digits..].all({ b => is_range_byte(b) }) { return .None }
+        .QueryFields(body[2..].to_vec())
+    } else {
+        item_slot(body)?
+    }
+    .Some((close + 1, slot))
+}
+
+priv fn is_range_byte(b: u8) -> bool { b >= '0' && b <= '9' || b == ',' || b == '-' || b == '.' }
+
+priv fn item_slot(body: [u8]) -> Option<Slot> {
+    let flags = Flags {}
+    let i: u64 = 0
+    while i < body.len() && !is_range_byte(body[i]) {
+        match body[i] {
+            '+' => { flags.selection = true },
+            '*' => { flags.matched = true },
+            's' => { flags.keep_space = true },
+            'n' => { flags.index = true },
+            'f' => { flags.file = true },
+            'r' => { flags.raw = true },
+            _ => return .None,
+        }
+        i += 1
+    }
+    if flags.index {
+        let letters: [u8] = if body[0] == '+' || body[0] == '*' { body[1..] } else { body }
+        // `{nr}` and `{rn}` are left alone because shells use `${nr}`.
+        let known = ["n", "fn", "nf", "fnf", "rnf", "rfn", "nrf", "nfr", "frn", "fnr"]
+        if !known.any({ k => std.bytes.eq(letters, k) }) { return .None }
+    }
+    if !body[i..].all({ b => is_range_byte(b) }) { return .None }
+    .Some(.Item { flags, ranges: body[i..].to_vec() })
+}
+
+priv fn next_slot(template: [u8], from: u64) -> Option<Found> {
+    let at = from
+    loop {
+        at = std.bytes.find_byte(template, at, template.len(), '{')
+        if at == template.len() { return .None }
+        if slot_at(template, at) is .Some((end, slot)) {
+            if at > from && template[at - 1] == '\\' { return .Some(Found { start: at - 1, end, slot: .Escaped }) }
+            return .Some(Found { start: at, end, slot })
+        }
+        at += 1
+    }
+}
+
+pub fn needs(template: [u8]) -> Needs {
+    let out = Needs { any: false, selection: false, matched: false, query: false }
+    let at: u64 = 0
+    while next_slot(template, at) is .Some(found) {
+        at = found.end
+        if found.slot is .Escaped { continue }
+        out.any = true
+        match found.slot {
+            .Item { flags, .. } => {
+                out.selection = out.selection || flags.selection
+                out.matched = out.matched || flags.matched
+            },
+            _ => { out.query = true },
+        }
+    }
+    out
+}
+
+/// Whether fzf runs the command at all: one that only refers to the current item does not run
+/// without a match. If it runs without a match, `Context.current` is `Item.none()`.
+pub fn Needs.can_run(n: Needs, has_current: bool, selected: u64, force_plus: bool) -> bool {
+    has_current || !n.any || n.query || n.matched || (n.selection || force_plus) && selected > 0
+}
+
+pub fn Item.none() -> Item { Item { text: [], index: .None } }
+
+/// The byte where character `index` starts.
+priv fn byte_at(text: [u8], index: u64) -> u64 {
+    let at: u64 = 0
+    for _ in 0..index { at += bff.ansi.char_len(text, at) }
+    at
+}
+
+/// The chosen fields joined, without the delimiter that ends them. `bff.fields` works on decoded
+/// text; its positions are used to cut the original bytes, so that invalid UTF-8 survives.
+priv fn pick(text: [u8], ranges: Vec<bff.fields.Range>, delimiter: bff.fields.Delimiter, keep_space: bool) -> Vec<u8> {
+    let joined: Vec<u8> = []
+    for field in bff.fields.select(bff.fields.split(text, delimiter), ranges) {
+        if field.text.is_empty() { continue }
+        joined.push_bytes(text[byte_at(text, field.start)..byte_at(text, field.start + field.text.len())])
+    }
+    let scalars = bff.text.decode(joined)
+    if !(delimiter is .Blank) { scalars = bff.fields.strip_delimiter(move scalars, delimiter) }
+    let end = scalars.len()
+    let start: u64 = 0
+    if !keep_space {
+        while end > 0 && bff.text.is_space(scalars[end - 1]) { end -= 1 }
+        while start < end && bff.text.is_space(scalars[start]) { start += 1 }
+    }
+    joined[byte_at(joined, start)..byte_at(joined, end)].to_vec()
+}
+
+priv struct Expansion { priv out: Vec<u8>, priv files: Vec<str> }
+
+priv fn query_fields(mut e: Expansion, spec: [u8], query: [u8], quoting: Quoting) {
+    let keep_space = spec.starts_with(b"s")
+    let ranges: [u8] = if keep_space { spec[1..] } else { spec }
+    if bff.fields.parse_ranges(std.text.from_utf8_lossy(ranges)) is .Some(parsed) {
+        push_quoted(mut e.out, pick(query, parsed, .Blank, keep_space), quoting)
+    } else {
+        e.out.push_bytes(b"{q:")
+        e.out.push_bytes(ranges)
+        e.out.push('}')
+    }
+}
+
+/// The value of an item before quoting.
+priv fn value_of(item: Item, flags: Flags, ranges: Vec<bff.fields.Range>, delimiter: bff.fields.Delimiter) -> Vec<u8> {
+    if flags.index {
+        let .Some(index) = item.index else { return b"''".to_vec() }
+        return std.bytes.of_str("$index")
+    }
+    if ranges.is_empty() { item.text.clone() } else { pick(item.text, ranges, delimiter, flags.keep_space) }
+}
+
+priv fn item_values(mut e: Expansion, flags: Flags, spec: [u8], shell: Shell, delimiter: bff.fields.Delimiter, context: Context) needs { std.os.Libc } fails { Failed } {
+    let ranges: Vec<bff.fields.Range> = []
+    if !spec.is_empty() {
+        let .Some(parsed) = bff.fields.parse_ranges(std.text.from_utf8_lossy(spec)) else {
+            e.out.push('{')
+            e.out.push_bytes(spec)
+            e.out.push('}')
+            return
+        }
+        ranges = parsed
+    }
+    let single: Vec<Item> = []
+    if context.current is .Some(item) { single.push(item.clone()) }
+    let items: [Item] = if flags.matched {
+        context.matched
+    } else if flags.selection || context.force_plus {
+        context.selected
+    } else {
+        single
+    }
+    if flags.file {
+        let content = std.bytes.Bytes.new()
+        let separator: u8 = if context.print0 { 0 } else { '\n' }
+        for item in items {
+            content.push_bytes(value_of(item, flags, ranges, delimiter))
+            content.push_byte(separator)
+        }
+        if items.is_empty() { content.push_byte(separator) }
+        let path = write_temporary(shell.temp_dir, content)?
+        if flags.raw { e.out.push_str(path) } else { push_quoted(mut e.out, path, shell.quoting) }
+        e.files.push(path)
+        return
+    }
+    for i in 0..items.len() {
+        if i > 0 { e.out.push(' ') }
+        let value = value_of(items[i], flags, ranges, delimiter)
+        if flags.raw || flags.index { e.out.push_bytes(value) } else { push_quoted(mut e.out, value, shell.quoting) }
+    }
+}
+
+priv fn expand_into(mut e: Expansion, template: [u8], shell: Shell, delimiter: bff.fields.Delimiter, context: Context) needs { std.os.Libc } fails { Failed } {
+    let at: u64 = 0
+    while next_slot(template, at) is .Some(found) {
+        e.out.push_bytes(template[at..found.start])
+        match found.slot {
+            .Escaped => e.out.push_bytes(template[found.start + 1..found.end]),
+            .Query => push_quoted(mut e.out, context.query, shell.quoting),
+            .QueryFields(spec) => query_fields(mut e, spec, context.query, shell.quoting),
+            .Action => e.out.push_str(context.action),
+            .Prompt => push_quoted(mut e.out, context.prompt, shell.quoting),
+            .Item { flags, ranges } => item_values(mut e, flags, ranges, shell, delimiter, context)?,
+        }
+        at = found.end
+    }
+    e.out.push_bytes(template[at..])
+}
+
+/// The command `template` stands for. Values are quoted for `shell`, except under the `r` flag.
+pub fn expand(template: [u8], shell: Shell, delimiter: bff.fields.Delimiter, context: Context) -> Command needs { std.os.Libc } fails { Failed } {
+    let e = Expansion { out: [], files: [] }
+    try { expand_into(mut e, template, shell, delimiter, context)? } catch {
+        Failed { message } => {
+            remove_files(e.files)
+            fail Failed { message }
+        },
+    }
+    Command { text: e.out, files: e.files }
+}
+
+/// Writes a new file that only this user can read.
+priv fn write_temporary(directory: str, content: std.bytes.Bytes) -> str needs { std.os.Libc } fails { Failed } {
+    let seed = std.perf.now_ns()
+    let attempt: u64 = 0
+    loop {
+        let path = "$directory/fzf-temp-${seed + attempt}"
+        try {
+            let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600)?
+            let written = try std.os.write_all(fd, content)
+            std.os.close_quiet(move fd)
+            if written is .Err(std.os.Errno { code }) {
+                std.os.unlink_quiet(path)
+                fail std.os.Errno { code }
+            }
+            return path
+        } catch {
+            std.os.Errno { code } => {
+                attempt += 1
+                if code != std.os.EEXIST || attempt == 100 { fail Failed { message: "can't write a temporary file in $directory: ${std.sys.io_of(code, "")}" } }
+            },
+        }
+    }
+}
+
+pub fn remove_files(files: [str]) needs { std.os.Libc } {
+    for path in files { std.os.unlink_quiet(path) }
+}

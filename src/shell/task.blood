@@ -1,0 +1,63 @@
+/// What bff does instead of starting the finder: print a script or a text, check the setup.
+namespace bff.shell
+
+priv const FAILED: u8 = 2
+
+/// Does `task` and returns the exit status.
+pub fn run(task: bff.cli.Task) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys } fails { std.sys.IoError } {
+    match task {
+        .Bash => print(BASH)?,
+        .Zsh => print(ZSH)?,
+        .Help => print(bff.cli.HELP)?,
+        .Version => print("${bff.cli.FZF_VERSION} (bff ${bff.cli.VERSION})\n")?,
+        .Compat => print(bff.cli.compat_text())?,
+        .Man => show_manual()?,
+        .Doctor => print(diagnosis())?,
+        .Link { dir } => link(dir)?,
+    }
+}
+
+priv fn print(text: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?
+    0
+}
+
+/// Lets `man` replace bff, if there is one, and prints the page's source otherwise.
+priv fn show_manual() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys } fails { std.sys.IoError } {
+    if std.sys.which("man", .BinaryOnly) is .None { return print(MANUAL)? }
+    let dir = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let file = std.path.join_in(.Posix, dir, "bff-${std.sys.Process.pid()}.1")
+    std.sys.Fs.write_atomic(file, MANUAL)?
+    let script = "man \"$$1\"; status=$$?; rm -f \"$$1\"; exit $$status"
+    try { std.sys.exec_replace("/bin/sh", ["sh", "-c", script, "sh", file], std.sys.Env.snapshot())? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "/bin/sh"),
+    }
+    0
+}
+
+/// Makes `dir/fzf` a link to this program, for plugins that start `fzf`. Replaces nothing.
+priv fn link(dir: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if dir.is_empty() {
+        std.sys.Stdio.eprintln("directory for the fzf link required")
+        return FAILED
+    }
+    let target = own_path()?
+    let link = std.path.join_in(.Posix, dir, "fzf")
+    if (try std.sys.Fs.lstat(link)).is_ok() {
+        std.sys.Stdio.eprintln("$link exists already; nothing was changed")
+        return FAILED
+    }
+    std.sys.Fs.symlink(target, link)?
+    print("$link now runs $target\nPlugins use it if $dir comes before the directory of any other fzf in PATH.\nTo undo this, delete $link.\n")?
+}
+
+/// The path of this program: the one in `PATH` if that is the same file, as it survives updates.
+priv fn own_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let real = std.sys.Process.self_path()?
+    if std.sys.which("bff", .BinaryOnly) is .Some(found) && same_file(found, real) { return found }
+    real
+}
+
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    ((try std.path.resolve(a)).ok() ?? a.clone()) == ((try std.path.resolve(b)).ok() ?? b.clone())
+}

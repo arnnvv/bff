@@ -1,0 +1,428 @@
+/// Colours and text attributes, and which part of the screen has which.
+namespace bff.cli
+
+@derive(Copy, Eq, Show)
+pub enum Color {
+    /// Left to the base theme or to a more general part.
+    Unset
+    /// The terminal's own colour.
+    Default
+    /// One of the terminal's 256 colours.
+    Index(u8)
+    Rgb { red: u8, green: u8, blue: u8 }
+}
+
+/// Text attributes, `ATTR_*` bits or-ed together. 0 means unset.
+pub const ATTR_REGULAR: u16 = 1
+pub const ATTR_BOLD: u16 = 2
+pub const ATTR_DIM: u16 = 4
+pub const ATTR_ITALIC: u16 = 8
+pub const ATTR_UNDERLINE: u16 = 16
+pub const ATTR_BLINK: u16 = 32
+pub const ATTR_REVERSE: u16 = 64
+pub const ATTR_STRIKETHROUGH: u16 = 128
+/// Drop the colours of the input text itself.
+pub const ATTR_STRIP: u16 = 256
+/// The shape of the underline, in three bits that only count with `ATTR_UNDERLINE`.
+/// None of them set is a plain line.
+pub const ATTR_UNDERLINE_DOUBLE: u16 = 512
+pub const ATTR_UNDERLINE_CURLY: u16 = 1024
+pub const ATTR_UNDERLINE_DOTTED: u16 = 1536
+pub const ATTR_UNDERLINE_DASHED: u16 = 2048
+/// Bold that comes from bff itself and not from `--color`.
+pub const ATTR_AUTO_BOLD: u16 = 4096
+
+@derive(Copy, Eq, Show)
+pub struct Style { pub color: Color = .Unset, pub attributes: u16 = 0 }
+
+/// A part of the screen that `--color` can name.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Part {
+    Input
+    Ghost
+    Disabled
+    Fg
+    Bg
+    ListFg
+    ListBg
+    AltBg
+    Nth
+    Nomatch
+    SelectedFg
+    SelectedBg
+    SelectedMatch
+    SelectedMatchBg
+    PreviewFg
+    PreviewBg
+    CurrentFg
+    CurrentBg
+    Gutter
+    AltGutter
+    Prompt
+    InputBg
+    InputBorder
+    InputLabel
+    Match
+    MatchBg
+    CurrentMatch
+    CurrentMatchBg
+    Spinner
+    Info
+    Pointer
+    Marker
+    Header
+    HeaderBg
+    HeaderBorder
+    HeaderLabel
+    Footer
+    FooterBg
+    FooterBorder
+    FooterLabel
+    Separator
+    Scrollbar
+    Border
+    PreviewBorder
+    PreviewLabel
+    PreviewScrollbar
+    BorderLabel
+    ListLabel
+    ListBorder
+    GapLine
+    Preview2Fg
+    Preview2Bg
+    Preview2Border
+    Preview2Label
+    Preview2Scrollbar
+}
+
+@derive(Copy, Eq, Show)
+pub enum BaseTheme { Dark, Light, Base16, NoColor }
+
+pub struct Theme {
+    /// By `Part`.
+    priv styles: Vec<Style>
+    pub colored: bool = true
+}
+
+/// Nothing set, so everything comes from the base theme.
+pub fn Theme.empty() -> Theme { Theme { styles: Vec.filled(Part.Preview2Scrollbar.index() + 1, Style {}) } }
+
+pub fn Theme.get(t: Theme, part: Part) -> Style { t.styles[part.index()] }
+
+pub fn Theme.set(mut t: Theme, part: Part, style: Style) { t.styles[part.index()] = style }
+
+/// The part a name in `--color` stands for.
+priv fn part_of(name: str) -> Option<Part> {
+    .Some(match name {
+        "query" | "input" | "input-fg" => .Input,
+        "ghost" => .Ghost,
+        "disabled" => .Disabled,
+        "fg" => .Fg,
+        "bg" => .Bg,
+        "list-fg" => .ListFg,
+        "list-bg" => .ListBg,
+        "alt-bg" => .AltBg,
+        "nth" => .Nth,
+        "nomatch" => .Nomatch,
+        "selected-fg" => .SelectedFg,
+        "selected-bg" => .SelectedBg,
+        "selected-hl" => .SelectedMatch,
+        "selected-hl-bg" => .SelectedMatchBg,
+        "preview-fg" => .PreviewFg,
+        "preview-bg" => .PreviewBg,
+        "current-fg" | "fg+" => .CurrentFg,
+        "current-bg" | "bg+" => .CurrentBg,
+        "gutter" => .Gutter,
+        "alt-gutter" => .AltGutter,
+        "prompt" => .Prompt,
+        "input-bg" => .InputBg,
+        "input-border" => .InputBorder,
+        "input-label" => .InputLabel,
+        "hl" => .Match,
+        "hl-bg" => .MatchBg,
+        "current-hl" | "hl+" => .CurrentMatch,
+        "current-hl-bg" | "hl-bg+" => .CurrentMatchBg,
+        "spinner" => .Spinner,
+        "info" => .Info,
+        "pointer" => .Pointer,
+        "marker" => .Marker,
+        "header" | "header-fg" => .Header,
+        "header-bg" => .HeaderBg,
+        "header-border" => .HeaderBorder,
+        "header-label" => .HeaderLabel,
+        "footer" | "footer-fg" => .Footer,
+        "footer-bg" => .FooterBg,
+        "footer-border" => .FooterBorder,
+        "footer-label" => .FooterLabel,
+        "separator" => .Separator,
+        "scrollbar" => .Scrollbar,
+        "border" => .Border,
+        "preview-border" => .PreviewBorder,
+        "preview-label" => .PreviewLabel,
+        "preview-scrollbar" => .PreviewScrollbar,
+        "label" => .BorderLabel,
+        "list-label" => .ListLabel,
+        "list-border" => .ListBorder,
+        "gap-line" => .GapLine,
+        "preview2-fg" => .Preview2Fg,
+        "preview2-bg" => .Preview2Bg,
+        "preview2-border" => .Preview2Border,
+        "preview2-label" => .Preview2Label,
+        "preview2-scrollbar" => .Preview2Scrollbar,
+        _ => return .None,
+    })
+}
+
+priv fn attribute_of(name: str) -> Option<u16> {
+    .Some(match name {
+        "bold" | "strong" => ATTR_BOLD,
+        "dim" => ATTR_DIM,
+        "strip" => ATTR_STRIP,
+        "italic" => ATTR_ITALIC,
+        "underline" => ATTR_UNDERLINE,
+        "underline-double" => ATTR_UNDERLINE | ATTR_UNDERLINE_DOUBLE,
+        "underline-curly" => ATTR_UNDERLINE | ATTR_UNDERLINE_CURLY,
+        "underline-dotted" => ATTR_UNDERLINE | ATTR_UNDERLINE_DOTTED,
+        "underline-dashed" => ATTR_UNDERLINE | ATTR_UNDERLINE_DASHED,
+        "blink" => ATTR_BLINK,
+        "reverse" => ATTR_REVERSE,
+        "strikethrough" => ATTR_STRIKETHROUGH,
+        _ => return .None,
+    })
+}
+
+priv fn hex_byte(text: str, at: u64) -> Option<u8> {
+    let value: Option<u64> = try std.num.parse_u64_radix(text[at..at + 2], 16)
+    .Some(value?.to_u8())
+}
+
+priv fn color_of(name: str) -> Option<Color> {
+    let index: u8 = match name {
+        "black" => 0,
+        "red" => 1,
+        "green" => 2,
+        "yellow" => 3,
+        "blue" => 4,
+        "magenta" => 5,
+        "cyan" => 6,
+        "white" => 7,
+        "bright-black" | "gray" | "grey" => 8,
+        "bright-red" => 9,
+        "bright-green" => 10,
+        "bright-yellow" => 11,
+        "bright-blue" => 12,
+        "bright-magenta" => 13,
+        "bright-cyan" => 14,
+        "bright-white" => 15,
+        _ => {
+            if name.starts_with("#") {
+                if name.len() != 7 || std.text.skip_bytes(name, 1, { b => std.text.is_ascii_hexdigit(b) }) != 7 { return .None }
+                return .Some(.Rgb { red: hex_byte(name, 1)?, green: hex_byte(name, 3)?, blue: hex_byte(name, 5)? })
+            }
+            let number = bff.fields.parse_int(name)?
+            if number == -1 { return .Some(.Default) }
+            if number < -1 || number > 255 { return .None }
+            number.to_u8()
+        },
+    }
+    .Some(.Index(index))
+}
+
+/// `name:color:attribute...`, in any order and number after the name.
+priv fn apply_color(mut theme: Theme, spec: str) -> bool {
+    let words = spec.split(":")
+    if words.len() < 2 { return false }
+    let .Some(part) = part_of(words[0]) else { return false }
+    let style = theme.get(part)
+    for i in 1..words.len() {
+        let word = words[i]
+        if word == "regular" {
+            style.attributes = ATTR_REGULAR
+        } else if attribute_of(word) is .Some(attribute) {
+            style.attributes |= attribute
+        } else if color_of(word) is .Some(color) {
+            style.color = color
+        } else if !word.is_empty() {
+            return false
+        }
+    }
+    theme.set(part, style)
+    true
+}
+
+/// The colours of a base theme; the parts it leaves unset follow others.
+pub fn BaseTheme.theme(base: BaseTheme) -> Theme {
+    let theme = Theme.empty()
+    let plain = [Part.Input, .Fg, .Bg]
+    for part in plain { theme.set(part, Style { color: .Default }) }
+    let parts = [Part.CurrentBg, .Prompt, .Match, .CurrentFg, .CurrentMatch, .Spinner, .Info, .Pointer, .Marker, .Header, .Footer, .Border, .BorderLabel]
+    let colors: [u8; 13] = match base {
+        .Dark => [236, 110, 108, 254, 151, 148, 144, 161, 168, 109, 109, 59, 145],
+        .Light => [251, 25, 66, 237, 23, 65, 101, 161, 168, 31, 31, 145, 59],
+        .Base16 => [8, 4, 2, 15, 10, 2, 3, 1, 5, 6, 6, 0, 0],
+        .NoColor => {
+            theme.colored = false
+            for part in parts {
+                if !(part is .CurrentFg | .CurrentMatch | .Border) { theme.set(part, Style { color: .Default }) }
+            }
+            return theme
+        },
+    }
+    for i in 0..parts.len() { theme.set(parts[i], Style { color: .Index(colors[i]) }) }
+    if base == .Base16 {
+        theme.set(.Border, Style {})
+        theme.set(.BorderLabel, Style { color: .Default })
+    }
+    theme
+}
+
+priv fn base_named(name: str) -> Option<BaseTheme> {
+    match name {
+        "dark" => .Some(.Dark),
+        "light" => .Some(.Light),
+        "base16" | "16" => .Some(.Base16),
+        "bw" | "no" => .Some(.NoColor),
+        _ => .None,
+    }
+}
+
+/// Applies `--color=SPEC`. A base theme starts over; the answer is the last one named.
+pub fn Theme.apply(mut theme: Theme, text: str) -> Option<BaseTheme> fails { Usage } {
+    let base: Option<BaseTheme> = .None
+    for spec in split_runs(std.text.ascii_lower_str(text), ", \t\r\n\u{c}") {
+        if spec.is_empty() { continue }
+        if base_named(spec) is .Some(named) {
+            base = .Some(named)
+            theme = named.theme()
+        } else if !apply_color(mut theme, spec) {
+            fail Usage { message: "invalid color specification: $spec" }
+        }
+    }
+    base
+}
+
+/// `over` where it says something, and else `under`.
+priv fn overlay(under: Style, over: Style) -> Style {
+    Style {
+        color: if over.color == .Unset { under.color } else { over.color }
+        attributes: if over.attributes == 0 { under.attributes } else { over.attributes }
+    }
+}
+
+priv const UNDERLINE_SHAPES: u16 = ATTR_UNDERLINE_DOTTED | ATTR_UNDERLINE_DASHED
+
+/// Both sets of attributes, except that `regular` drops the first and an underline replaces its shape.
+pub fn merge_attributes(under: u16, over: u16) -> u16 {
+    if over & ATTR_REGULAR != 0 { return (over & ~ATTR_REGULAR) | (under & ATTR_AUTO_BOLD) }
+    let kept = if over & ATTR_UNDERLINE != 0 { under & ~UNDERLINE_SHAPES } else { under }
+    (kept & ~ATTR_REGULAR) | over
+}
+
+priv fn Style.merge(under: Style, over: Style) -> Style {
+    Style {
+        color: if over.color == .Unset { under.color } else { over.color }
+        attributes: if over.attributes == 0 { under.attributes } else { merge_attributes(under.attributes, over.attributes) }
+    }
+}
+
+/// `STYLE.attributes` when neither the user nor the theme has set the part.
+priv fn or_attributes(style: Style, attributes: u16) -> Style {
+    let is_unset = style.color == .Unset && style.attributes & ~ATTR_AUTO_BOLD == 0
+    Style { attributes: if is_unset { style.attributes | attributes } else { style.attributes }, ..style }
+}
+
+/// The base theme fzf picks when none is named; `term` is `$TERM`.
+pub fn BaseTheme.for_terminal(term: str) -> BaseTheme { if term.contains("256") { .Dark } else { .Base16 } }
+
+/// Every part with its final colour and attributes: what the user set, then the base theme, then
+/// the part it follows. `Nth` keeps only what the user set.
+pub fn Options.resolved_theme(o: Options, term: str) -> Theme {
+    let base_name = o.base_theme ?? BaseTheme.for_terminal(term)
+    let base = base_name.theme()
+    let t = o.theme.clone()
+    t.colored = base.colored
+    if o.black { t.set(.Bg, Style { color: .Index(0) }) }
+    if o.bold {
+        for part in [Part.CurrentFg, .CurrentMatch, .Prompt, .Input, .Pointer, .Spinner] {
+            let style = t.get(part)
+            if style.attributes & ATTR_REGULAR == 0 { style.attributes |= ATTR_AUTO_BOLD }
+            t.set(part, style)
+        }
+    }
+    if !base.colored {
+        t.set(.Match, or_attributes(t.get(.Match), ATTR_UNDERLINE))
+        t.set(.CurrentFg, or_attributes(t.get(.CurrentFg), ATTR_REVERSE))
+        t.set(.CurrentMatch, or_attributes(t.get(.CurrentMatch), ATTR_REVERSE | ATTR_UNDERLINE))
+        t.set(.Gutter, or_attributes(t.get(.Gutter), ATTR_DIM))
+    }
+    if base.get(.Border) == (Style {}) { t.set(.Border, or_attributes(t.get(.Border), ATTR_DIM)) }
+    for part in [Part.Input, .Fg, .Bg, .CurrentBg, .Prompt, .Match, .CurrentFg, .CurrentMatch, .Spinner, .Info, .Pointer, .Marker, .Header, .Footer, .Border, .BorderLabel] {
+        t.set(part, overlay(base.get(part), t.get(part)))
+    }
+    t.follow_list()
+    t.follow_input(o)
+    t.follow_sections(o)
+    t.follow_preview()
+    t.set(.Nomatch, or_attributes(t.get(.Nomatch), ATTR_DIM))
+    t
+}
+
+/// Takes what `part` leaves unset from `source`.
+priv fn Theme.follow(mut t: Theme, part: Part, source: Part) { t.set(part, overlay(t.get(source), t.get(part))) }
+
+priv fn Theme.follow_list(mut t: Theme) {
+    t.follow(.ListFg, .Fg)
+    t.follow(.ListBg, .Bg)
+    // Attributes of the list add up with those of the special lines.
+    t.set(.CurrentFg, t.get(.ListFg).merge(t.get(.CurrentFg)))
+    t.set(.SelectedFg, t.get(.ListFg).merge(t.get(.SelectedFg)))
+    t.follow(.SelectedBg, .ListBg)
+    t.follow(.SelectedMatch, .Match)
+    t.follow(.SelectedMatchBg, .MatchBg)
+    t.follow(.Gutter, .CurrentBg)
+    t.follow(.AltGutter, .Gutter)
+}
+
+priv fn Theme.follow_input(mut t: Theme, o: Options) {
+    let ghost = t.get(.Ghost)
+    // A ghost colour alone does not take the bold of the input.
+    if ghost.color != .Unset && ghost.attributes == 0 { ghost.attributes = ATTR_REGULAR }
+    t.set(.Ghost, overlay(t.get(.Input), or_attributes(ghost, ATTR_DIM)))
+    t.follow(.Disabled, .Input)
+    // Without a window of its own a section has the background of the list.
+    if o.input_border is .Unset | .None { t.set(.InputBg, t.get(.ListBg)) }
+    t.follow(.InputBg, .Bg)
+    t.follow(.InputBorder, .Border)
+    t.follow(.InputLabel, .BorderLabel)
+}
+
+priv fn Theme.follow_sections(mut t: Theme, o: Options) {
+    let scrollbar_set = t.get(.Scrollbar) != Style {}
+    let preview_border_set = t.get(.PreviewBorder) != Style {}
+    t.follow(.ListLabel, .BorderLabel)
+    t.follow(.ListBorder, .Border)
+    t.follow(.Separator, .ListBorder)
+    t.follow(.Scrollbar, .ListBorder)
+    t.follow(.GapLine, .ListBorder)
+    t.follow(.PreviewBorder, .Border)
+    t.follow(.PreviewScrollbar, if scrollbar_set && !preview_border_set { .Scrollbar } else { .PreviewBorder })
+    let list_has_frame = o.list_border.lines() == 2 && o.list_border != .Unset
+    t.follow(.HeaderBg, .Bg)
+    t.follow(.HeaderBorder, if list_has_frame && (o.header_border == .Inline || o.header_lines_border == .Inline) { .ListBorder } else { .Border })
+    t.follow(.HeaderLabel, .BorderLabel)
+    t.follow(.FooterBg, .Bg)
+    t.follow(.FooterBorder, if list_has_frame && o.footer_border == .Inline { .ListBorder } else { .Border })
+    t.follow(.FooterLabel, .BorderLabel)
+}
+
+priv fn Theme.follow_preview(mut t: Theme) {
+    let border_set = t.get(.Preview2Border) != Style {}
+    t.follow(.PreviewFg, .Fg)
+    t.follow(.PreviewBg, .Bg)
+    t.follow(.PreviewLabel, .BorderLabel)
+    t.follow(.Preview2Fg, .PreviewFg)
+    t.follow(.Preview2Bg, .PreviewBg)
+    t.follow(.Preview2Label, .PreviewLabel)
+    t.follow(.Preview2Border, .PreviewBorder)
+    t.follow(.Preview2Scrollbar, if border_set { .Preview2Border } else { .PreviewScrollbar })
+}

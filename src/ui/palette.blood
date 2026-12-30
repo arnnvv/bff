@@ -1,0 +1,96 @@
+/// The pens the screen is drawn with, from the resolved colour theme.
+namespace bff.ui
+
+/// `over` on top of `under`. `regular` clears everything but the bold that bff adds itself.
+pub fn merge_attributes(under: u16, over: u16) -> u16 {
+    if over & bff.cli.ATTR_REGULAR != 0 { return over & ~bff.cli.ATTR_REGULAR | under & bff.cli.ATTR_AUTO_BOLD }
+    let kept = under & ~bff.cli.ATTR_REGULAR
+    if over & bff.cli.ATTR_UNDERLINE == 0 { return kept | over }
+    kept & ~(bff.cli.ATTR_UNDERLINE_DOTTED | bff.cli.ATTR_UNDERLINE_DASHED) | over
+}
+
+priv fn above(under: bff.cli.Color, over: bff.cli.Color) -> bff.cli.Color { if over is .Unset { under } else { over } }
+
+/// `over` on top of `p`, where `Unset` colours let `p` through.
+pub fn Pen.merge(p: Pen, over: Pen) -> Pen {
+    Pen {
+        fg: above(p.fg, over.fg)
+        bg: above(p.bg, over.bg)
+        line: above(p.line, over.line)
+        attributes: merge_attributes(p.attributes, over.attributes)
+    }
+}
+
+pub fn Pen.with(p: Pen, attributes: u16) -> Pen { Pen { attributes: merge_attributes(p.attributes, attributes), ..p } }
+
+pub fn Pen.on(p: Pen, bg: bff.cli.Color) -> Pen { Pen { bg: above(p.bg, bg), ..p } }
+
+/// The colours of `p` with the text style of `style` on top.
+pub fn Pen.styled(p: Pen, style: bff.cli.Style) -> Pen {
+    Pen { fg: above(p.fg, style.color), attributes: merge_attributes(p.attributes, style.attributes), ..p }
+}
+
+pub fn Pen.has_background(p: Pen) -> bool {
+    if p.attributes & bff.cli.ATTR_REVERSE != 0 { !(p.fg is .Default) } else { !(p.bg is .Default) }
+}
+
+priv fn solid(color: bff.cli.Color) -> bff.cli.Color { if color is .Unset { .Default } else { color } }
+
+pub struct Palette {
+    pub theme: bff.cli.Theme
+    pub normal: Pen
+    pub selected: Pen
+    pub current: Pen
+    pub matched: Pen
+    pub selected_matched: Pen
+    pub current_matched: Pen
+    pub pointer: Pen
+    pub current_pointer: Pen
+    pub current_empty: Pen
+    pub gutter: Pen
+    pub alternate_gutter: Pen
+    /// For a blank gutter character, which shows as its background.
+    pub blank_gutter: Pen
+    pub alternate_blank_gutter: Pen
+    pub marker: Pen
+    pub current_marker: Pen
+}
+
+pub fn Palette.pen(p: Palette, text: bff.cli.Part, background: bff.cli.Part) -> Pen {
+    theme_pen(p.theme, text, background)
+}
+
+priv fn theme_pen(theme: bff.cli.Theme, text: bff.cli.Part, background: bff.cli.Part) -> Pen {
+    let style = theme.get(text)
+    let fg = solid(style.color)
+    let swapped = fg is .Default && style.attributes & bff.cli.ATTR_REVERSE != 0
+    Pen { fg, bg: if swapped { .Default } else { solid(theme.get(background).color) }, attributes: style.attributes }
+}
+
+/// For blank cells on `background`.
+priv fn empty_pen(theme: bff.cli.Theme, background: bff.cli.Part) -> Pen {
+    Pen { attributes: bff.cli.ATTR_REGULAR, ..theme_pen(theme, .ListFg, background) }
+}
+
+/// `theme` must be resolved, every part having its final colour.
+pub fn Palette.new(move theme: bff.cli.Theme) -> Palette {
+    let selected_differs = theme.get(.SelectedBg).color != theme.get(.ListBg).color
+    Palette {
+        normal: theme_pen(theme, .ListFg, .ListBg)
+        selected: theme_pen(theme, .SelectedFg, .SelectedBg)
+        current: theme_pen(theme, .CurrentFg, .CurrentBg)
+        matched: theme_pen(theme, .Match, .ListBg)
+        selected_matched: theme_pen(theme, .SelectedMatch, .SelectedBg)
+        current_matched: theme_pen(theme, .CurrentMatch, .CurrentBg)
+        pointer: theme_pen(theme, .Pointer, .Gutter)
+        current_pointer: theme_pen(theme, .Pointer, .CurrentBg)
+        current_empty: empty_pen(theme, .CurrentBg)
+        gutter: theme_pen(theme, .Gutter, .ListBg)
+        alternate_gutter: theme_pen(theme, .AltGutter, .ListBg)
+        blank_gutter: empty_pen(theme, .Gutter)
+        alternate_blank_gutter: empty_pen(theme, .AltGutter)
+        marker: theme_pen(theme, .Marker, if selected_differs { .SelectedBg } else { .ListBg })
+        current_marker: theme_pen(theme, .Marker, .CurrentBg)
+        theme
+    }
+}

@@ -1,0 +1,25 @@
+namespace bff.history
+
+test "queries are kept up to the limit" {
+    provide { std.sys.MemFs } {
+        let h = History.open("h", 3)?
+        for line in ["one", "two", "", "three", "four"] { h.append(line)? }
+        assert std.text.from_utf8_lossy(std.sys.Fs.read("h")?) == "two\nthree\nfour\n"
+    }
+}
+
+test "edited entries last while going through the history" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("h", std.bytes.of_str("one\ntwo\n"))?
+        let h = History.open("h", 10)?
+        h.edit("draft")
+        assert h.previous() == "two"
+        h.edit("two!")
+        assert h.previous() == "one"
+        assert h.previous() == "one"
+        assert h.next() == "two!"
+        assert h.next() == "draft"
+        assert h.next() == "draft"
+        assert std.text.from_utf8_lossy(std.sys.Fs.read("h")?) == "one\ntwo\n"
+    }
+}

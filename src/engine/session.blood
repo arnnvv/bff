@@ -1,0 +1,375 @@
+/// The search engine as the terminal interface sees it.
+///
+/// Reading and searching happen on other threads. The interface asks for the newest view, and is woken
+/// when there is a newer one.
+namespace bff.engine
+
+/// A record: its place in the input, counted from 0, header lines included.
+/// It means the same record in all views with the same `input_rev`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ItemId { pub index: u64 }
+
+/// A consistent result. It stays usable until the session returns the next one.
+@derive(Copy, Eq, Show)
+pub struct View {
+    /// Rises with each `feed_fd`, once the new input has its first record or has ended.
+    pub input_rev: u64
+    /// Rises with each `search` and each change of options.
+    pub query_rev: u64
+    /// The oldest record searched; those before it are header lines, or too old for `--tail`.
+    pub first: u64 = 0
+    /// Records searched.
+    pub total: u64
+    pub matched: u64
+    /// Whether more input may come.
+    pub reading: bool
+    /// Whether a newer view is on its way.
+    pub searching: bool
+    /// Whether this answers the latest query over all input so far.
+    pub current: bool
+}
+
+/// Half open, in characters.
+@derive(Copy, Eq, Show)
+pub struct Span { pub start: u64, pub end: u64 }
+
+pub linear struct Session {
+    priv config: Config
+    priv core: std.sync.Shared<Core>
+    priv reader: Option<Reader>
+    priv query: Vec<u8>
+    priv query_rev: u64
+    priv input_rev: u64
+    /// As in `Search`.
+    priv text_rev: u64
+    priv options_rev: u64
+    /// What the last view returned shows.
+    priv shown: Answer
+    /// Its matches in order, as many as somebody has asked for beyond those it holds.
+    priv deep: Vec<u64>
+}
+
+/// The thread that reads the input, which ends soon after `stop` is closed.
+priv linear struct Reader { priv thread: std.sys.Thread<()>, priv stop: std.os.Fd }
+
+priv fn stop_reader(move reader: Option<Reader>) needs { std.os.Libc } {
+    if move reader is .Some(r) {
+        let Reader { thread, stop } = move r
+        std.os.close_quiet(move stop)
+        std.sys.Thread.join<()>(move thread)
+    }
+}
+
+priv struct WorkerArg { priv core: std.sync.Shared<Core>, priv id: u64 }
+
+priv fn release_core(move c: std.sync.Shared<Core>) {
+    std.sync.Shared.release_with<Core>(move c, { move c =>
+        let Core { state, bells, crew, answered, .. } = move c
+        // Always empty here, as each thread holds on to the core.
+        std.sync.Mutex.into_inner(move crew).drain_with({ move t => std.sys.Thread.join<()>(move t) })
+        let State { store, search, round, last, deep, answer, recent, .. } = std.sync.Mutex.into_inner(move state)
+        recent.drain_with({ move r =>
+            let Recent { answer, .. } = move r
+            answer.release()
+        })
+        release_store(move store)
+        std.sync.Shared.release<Search>(move search)
+        if move round is .Some(r) { release_round(move r) }
+        if move last is .Some(r) { release_round(move r) }
+        if move deep is .Some(d) { std.sync.Shared.release_with<Deep>(move d, { move d => d.release() }) }
+        answer.release()
+        bells.drain_with({ move b => std.sync.Channel.release<()>(move b) })
+        std.sync.Channel.release<()>(move answered)
+    })
+}
+
+/// Makes sure that there are `count` search threads, or as many as were asked for.
+fn hire(core: std.sync.Shared<Core>, count: u64) needs { std.sys.Threads, terminal.TermWakeSys } {
+    std.sync.Shared.with<Core, ()>(core, { c: Core =>
+        c.crew.with { mut crew: Vec<std.sys.Thread<()>> =>
+            for id in crew.len_linear()..std.num.min(count, c.bells.len_linear()) {
+                let arg = WorkerArg { core: std.sync.Shared.share<Core>(core), id }
+                match move std.sys.Thread.spawn(move arg, { move a: WorkerArg =>
+                    let WorkerArg { core, id } = move a
+                    std.sync.Shared.with<Core, ()>(core, { c: Core => c.work(id) })
+                    release_core(move core)
+                }) {
+                    .Ok(t) => crew.push_linear(move t),
+                    .Err(e) => {
+                        let std.sys.Thread.SpawnError { arg, .. } = move e
+                        let WorkerArg { core, .. } = move arg
+                        release_core(move core)
+                        return
+                    },
+                }
+            }
+        }
+    })
+}
+
+/// Opens the engine. `wake` is rung whenever `view` has something newer.
+/// Until the first `feed_fd` the input is empty and complete.
+pub fn Session.open(move config: Config, wake: Option<terminal.Waker>) -> Session needs { std.sys.Threads, std.os.Libc, terminal.TermWakeSys } fails { std.sys.IoError } {
+    let separator = config.separator()
+    let threads = thread_count(config.threads)
+    let bells: Vec<std.sync.Channel<()>> = Vec.new_linear<std.sync.Channel<()>>()
+    for _ in 0..threads { bells.push_linear(std.sync.Channel.new<()>(1)) }
+    let store = std.sync.Shared.new<bff.store.Store>(bff.store.Store.new(0, separator, false, config.raw_chunks))
+    let search = std.sync.Shared.new<Search>(Search.new([], config, [], separator, 1, 0))
+    let answer = Answer {
+        query_rev: 0, version: 0, first: 0, total: 0, reading: false, sealed: 0, matched: 0, top: []
+        store: std.sync.Shared.share<bff.store.Store>(store)
+        search: std.sync.Shared.share<Search>(search)
+    }
+    let shown = answer.share()
+    let core = std.sync.Shared.new<Core>(Core {
+        keep_last: config.tail
+        wake
+        state: std.sync.Mutex.new(State {
+            store, wanted_input: 0, search, query_rev: 0, excluded: []
+            ask: Ask { query: [], config: config.clone(), text_rev: 1, options_rev: 0 }
+            done: bff.match.Tally.new(bff.match.KEPT), covered: 0, round: .None, last: .None, deep: .None
+            finished: 0, sealed_part: bff.match.Tally.new(bff.match.KEPT), tail_part: bff.match.Tally.new(bff.match.KEPT)
+            answer, recent: Vec.new_linear<Recent>(), closing: false
+        })
+        latest: std.sync.Atomic.new<u64>(0)
+        bells
+        crew: std.sync.Mutex.new(Vec.new_linear<std.sys.Thread<()>>())
+        answered: std.sync.Channel.new<()>(1)
+    })
+    // Little input needs no more; the reader starts the others.
+    hire(core, 1)
+    Session { config, core, reader: .None, query: [], query_rev: 0, input_rev: 0, text_rev: 1, options_rev: 0, shown, deep: [] }
+}
+
+/// Starts to read records from `fd`, and closes it at the end if `owned`. Stops reading the previous input,
+/// but its records stay until the new input has its first one, or has ended; with `hold` until it has ended.
+/// `separator` is what ends the records of this input.
+pub fn Session.feed_fd(mut s: Session, fd: i32, owned: bool, separator: u8, hold: bool) needs { std.sys.Threads, std.os.Libc, terminal.TermWakeSys } fails { std.sys.IoError } {
+    let (stop, stopped) = try { std.os.unix_pair()? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    stop_reader(std.mem.replace(mut s.reader, .None))
+    s.input_rev += 1
+    let rev = s.input_rev
+    std.sync.Shared.with<Core, ()>(s.core, { c: Core => c.state.with { mut state: State => state.wanted_input = rev } })
+    let store = std.sync.Shared.new<bff.store.Store>(bff.store.Store.new(rev, separator, true, s.config.raw_chunks))
+    let source = Source { core: std.sync.Shared.share<Core>(s.core), store, fd: std.os.from_raw(fd), owned, hold, stopped }
+    match move std.sys.Thread.spawn(move source, { move source: Source => source.run() }) {
+        .Ok(thread) => stop_reader(std.mem.replace(mut s.reader, .Some(Reader { thread, stop }))),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg: source, error } = move e
+            source.release()
+            std.os.close_quiet(move stop)
+            fail error
+        },
+    }
+}
+
+/// With `same_options` the answers from before still hold.
+priv fn Session.start_search(mut s: Session, same_options: bool) needs { terminal.TermWakeSys } {
+    s.query_rev += 1
+    let rev = s.query_rev
+    let ask = Ask { query: s.query.clone(), config: s.config.clone(), text_rev: s.text_rev, options_rev: s.options_rev }
+    std.sync.Shared.with<Core, ()>(s.core, { c: Core =>
+        let recalled = c.state.with { mut state: State =>
+            std.mem.swap(mut state.ask, mut ask)
+            state.query_rev = rev
+            state.restart()
+            if !same_options { state.forget_recent() }
+            if c.recall(mut state) { return true }
+            c.advance(mut state)
+            false
+        }
+        if recalled { c.announce() }
+    })
+}
+
+/// Searches for something else. Returns at once.
+pub fn Session.search(mut s: Session, query: [u8]) needs { terminal.TermWakeSys } {
+    s.query = query.to_vec()
+    s.start_search(true)
+}
+
+/// Leaves records of the shown input out of all results from now on, until another input replaces it.
+pub fn Session.exclude(mut s: Session, ids: [ItemId]) needs { terminal.TermWakeSys } {
+    let input_rev = s.shown.input_rev()
+    std.sync.Shared.with<Core, ()>(s.core, { c: Core =>
+        c.state.with { mut state: State =>
+            // The numbers mean other records if a new input has just taken over.
+            if state.input_rev() != input_rev { return }
+            for id in ids { state.excluded.push(id.index) }
+            state.excluded.sort_unstable()
+        }
+    })
+    s.options_rev += 1
+    s.start_search(false)
+}
+
+/// Undoes all calls of `exclude`.
+pub fn Session.restore_excluded(mut s: Session) needs { terminal.TermWakeSys } {
+    std.sync.Shared.with<Core, ()>(s.core, { c: Core => c.state.with { mut state: State => state.excluded = [] } })
+    s.options_rev += 1
+    s.start_search(false)
+}
+
+pub fn Session.set_nth(mut s: Session, move nth: Vec<bff.fields.Range>) needs { terminal.TermWakeSys } {
+    s.config.nth = nth
+    s.options_rev += 1
+    s.start_search(false)
+}
+
+pub fn Session.set_with_nth(mut s: Session, move with_nth: Option<bff.fields.Template>) needs { terminal.TermWakeSys } {
+    s.config.with_nth = with_nth
+    s.options_rev += 1
+    s.text_rev += 1
+    s.start_search(false)
+}
+
+/// Changes how many of the first records are header lines, which no search finds.
+pub fn Session.set_header_lines(mut s: Session, count: u64) needs { terminal.TermWakeSys } {
+    s.config.header_lines = count
+    s.options_rev += 1
+    s.start_search(false)
+}
+
+pub fn Session.toggle_sort(mut s: Session) needs { terminal.TermWakeSys } {
+    s.config.sort = !s.config.sort
+    s.start_search(false)
+}
+
+/// Takes over the newest answer, and describes it.
+pub fn Session.view(mut s: Session) -> View {
+    let state = std.sync.Shared.with<Core, (Option<Answer>, u64, u64, u64)>(s.core, { c: Core =>
+        c.state.with { mut state: State =>
+            let snapshot = std.sync.Shared.with<bff.store.Store, bff.store.Snapshot>(state.store, { x: bff.store.Store => x.snapshot() })
+            let is_new = state.answer.query_rev != s.shown.query_rev || state.answer.version != s.shown.version || state.answer.input_rev() != s.shown.input_rev()
+            (if is_new { .Some(state.answer.share()) } else { .None }, snapshot.version, state.query_rev, state.wanted_input)
+        }
+    })
+    let (new, version, query_rev, wanted_input) = move state
+    if move new is .Some(answer) {
+        std.mem.replace(mut s.shown, move answer).release()
+        s.deep = []
+    }
+    let input_rev = s.shown.input_rev()
+    let up_to_date = s.shown.query_rev == query_rev && s.shown.version == version
+    View {
+        input_rev
+        query_rev: s.shown.query_rev
+        first: s.shown.first
+        total: s.shown.total
+        matched: s.shown.matched
+        reading: s.shown.reading || input_rev != wanted_input
+        searching: !up_to_date
+        current: up_to_date && input_rev == wanted_input
+    }
+}
+
+/// Waits for the answer to the latest query over all input read so far. While a new input has no records yet,
+/// that is still the previous input, and `current` stays false.
+pub fn Session.wait_current(mut s: Session) -> View {
+    let (version, input_rev) = std.sync.Shared.with<Core, (u64, u64)>(s.core, { c: Core =>
+        c.state.with { mut state: State =>
+            std.sync.Shared.with<bff.store.Store, (u64, u64)>(state.store, { x: bff.store.Store => (x.snapshot().version, x.input_rev) })
+        }
+    })
+    loop {
+        let view = s.view()
+        let covers = s.shown.version >= version || s.shown.input_rev() > input_rev
+        if s.shown.query_rev == s.query_rev && covers { return view }
+        std.sync.Shared.with<Core, ()>(s.core, { c: Core => let _ = try c.answered.recv() })
+    }
+}
+
+/// Waits up to `timeout_ns` for a newer answer than the last view, for callers without a waker.
+pub fn Session.wait_newer(s: Session, timeout_ns: u64) {
+    std.sync.Shared.with<Core, ()>(s.core, { c: Core => let _ = c.answered.recv_timeout(timeout_ns) })
+}
+
+/// Ranks at least `count` matches of the shown answer.
+priv fn Session.rank_deep(mut s: Session, count: u64) {
+    if s.deep.len() >= std.num.min(count, s.shown.matched) { return }
+    // Some more, so that scrolling down doesn't come back here with every page.
+    let limit = std.num.max(4096, count.saturating_mul(4))
+    if limit > s.shown.matched / 2 { limit = std.u64.MAX }
+    s.deep = std.sync.Shared.with<Core, Vec<u64>>(s.core, { c: Core => c.rank_deep(s.shown, limit) })
+}
+
+/// The record at a rank, counted from 0. Past the best few hundred this has to rank more matches first.
+pub fn Session.at(mut s: Session, view: View, rank: u64) -> Option<ItemId> {
+    if !s.shows(view) || rank >= view.matched { return .None }
+    if rank >= s.shown.top.len() { s.rank_deep(rank + 1) }
+    let order = if rank < s.shown.top.len() { s.shown.top[rank].order } else { s.deep[rank] }
+    .Some(ItemId { index: std.sync.Shared.with<Search, u64>(s.shown.search, { search: Search => search.index(order) }) })
+}
+
+/// Whether the session still holds this view.
+priv fn Session.shows(s: Session, view: View) -> bool {
+    view.query_rev == s.shown.query_rev && view.input_rev == s.shown.input_rev() && view.total == s.shown.total
+}
+
+/// Where a record is in the view, if it matches.
+pub fn Session.rank_of(mut s: Session, view: View, id: ItemId) -> Option<u64> {
+    if !s.shows(view) { return .None }
+    let order = std.sync.Shared.with<Search, u64>(s.shown.search, { search: Search => search.order(id.index) })
+    for rank in 0..s.shown.top.len() { if s.shown.top[rank].order == order { return .Some(rank) } }
+    if s.shown.top.len() == view.matched { return .None }
+    s.rank_deep(view.matched)
+    s.deep.find_index({ x => x == order })
+}
+
+/// Calls `visit` for each match, best first.
+pub fn Session.each_match(mut s: Session, view: View, visit: |ItemId| -> () from { visit }) {
+    for rank in 0..view.matched { if s.at(view, rank) is .Some(id) { visit(id) } }
+}
+
+/// The bytes of a record as they were read.
+pub fn Session.original(s: Session, id: ItemId) -> Vec<u8> {
+    std.sync.Shared.with<bff.store.Store, Option<Vec<u8>>>(s.shown.store, { x: bff.store.Store => x.record(id.index) }) ?? []
+}
+
+/// The text of a record to show: what `--with-nth` leaves of it.
+pub fn Session.display(s: Session, id: ItemId) -> Vec<u8> {
+    let record = s.original(id)
+    if s.config.with_nth is .None { return record }
+    std.sync.Shared.with<Search, Vec<u8>>(s.shown.search, { search: Search => std.bytes.of_str(bff.text.encode(search.displayed(record, id.index))) })
+}
+
+/// What `display` returns, and which of its characters the query matched. Reading a record can mean unpacking
+/// a whole chunk, so this does it once for both.
+pub fn Session.display_matched(s: Session, id: ItemId) -> (Vec<u8>, Vec<Span>) {
+    let record = s.original(id)
+    let (rendered, spans) = std.sync.Shared.with<Search, (Option<Vec<u8>>, Vec<Span>)>(s.shown.search, { search: Search =>
+        let rendered: Option<Vec<u8>> = if search.with_nth is .None { .None } else { .Some(std.bytes.of_str(bff.text.encode(search.displayed(record, id.index)))) }
+        (rendered, search.positions(record, id.index))
+    })
+    (rendered ?? record, spans)
+}
+
+/// The first `--header-lines` records, as far as they have been read.
+pub fn Session.header_lines(s: Session) -> Vec<Vec<u8>> {
+    std.sync.Shared.with<bff.store.Store, Vec<Vec<u8>>>(s.shown.store, { x: bff.store.Store =>
+        let lines: Vec<Vec<u8>> = []
+        for index in 0..s.config.header_lines { if x.record(index) is .Some(line) { lines.push(line) } else { break } }
+        lines
+    })
+}
+
+/// Stops everything, also a reader that waits for more input.
+pub fn Session.close(move s: Session) needs { std.os.Libc } {
+    let Session { core, reader, shown, .. } = move s
+    stop_reader(move reader)
+    std.sync.Shared.with<Core, ()>(core, { c: Core =>
+        c.state.with { mut state: State =>
+            state.closing = true
+            drop_round(mut state)
+        }
+        let _ = c.latest.fetch_add(1, .AcqRel)
+        for i in 0..c.bells.len_linear() { c.bells[i].close() }
+    })
+    // Nobody adds to it any more: the reader has ended.
+    let crew: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    std.sync.Shared.with<Core, ()>(core, { c: Core => c.crew.with { mut all: Vec<std.sys.Thread<()>> => std.mem.swap(mut all, mut crew) } })
+    crew.drain_with({ move t => std.sys.Thread.join<()>(move t) })
+    shown.release()
+    release_core(move core)
+}

@@ -1,0 +1,143 @@
+/// `--filter`: print the matching lines of the input, best first.
+namespace bff.filter
+
+/// Chunks that the reading thread searches itself, so that a small input needs no other thread.
+priv const ALONE: u64 = 16
+
+/// The chunks of an input.
+priv struct Input {
+    priv gather: bff.store.Gather
+    /// With `--tail`: how many records to keep, and the last chunks, once all has been read.
+    priv tail: u64
+    priv held: Vec<bff.store.Chunk>
+    /// Records before this one are header lines, or too old.
+    priv first: u64
+    priv ended: bool
+}
+
+/// The next chunk, or `None` at the end. With `impatient`, whatever a single read brings.
+priv fn Input.read(mut i: Input, fd: std.os.BorrowedFd, impatient: bool) -> Option<bff.store.Chunk> needs { std.os.Libc } {
+    while !i.ended {
+        if bff.engine.read_some(fd, mut i.gather) == 0 {
+            i.ended = true
+            i.gather.end_input()
+        }
+        if impatient || i.ended || i.gather.is_full() { if move i.gather.cut() is .Some(chunk) { return .Some(chunk) } }
+    }
+    .None
+}
+
+/// Reads everything, but holds on to the last records only.
+priv fn Input.read_tail(mut i: Input, fd: std.os.BorrowedFd) needs { std.os.Libc } {
+    let start: u64 = 0
+    let total: u64 = 0
+    while move i.read(fd, false) is .Some(chunk) {
+        total = chunk.first + chunk.lines
+        i.held.push(move chunk)
+        i.first = std.num.max(i.first, total.saturating_sub(i.tail))
+        while start < i.held.len() && i.held[start].first + i.held[start].lines <= i.first {
+            // Frees the text; `next` skips it.
+            i.held[start] = bff.store.Chunk.new([0], 0, 0)
+            start += 1
+        }
+    }
+    i.held.reverse()
+    i.tail = 0
+}
+
+priv fn Input.next(mut i: Input, fd: std.os.BorrowedFd) -> Option<bff.store.Chunk> needs { std.os.Libc } {
+    if i.tail > 0 { i.read_tail(fd) }
+    while !i.held.is_empty() {
+        let chunk = i.held.pop() ?? bff.store.Chunk.new([0], 0, 0)
+        if chunk.lines > 0 { return .Some(chunk) }
+    }
+    i.read(fd, false)
+}
+
+priv struct Job { priv number: u64, priv chunk: bff.store.Chunk }
+
+/// Everything that is the same for all chunks.
+priv struct Task { priv search: bff.engine.Search, priv printer: Printer, priv separator: u8, priv threads: u64 }
+
+priv fn config_of(o: bff.cli.Options) -> bff.engine.Config {
+    bff.engine.Config {
+        query: o.query, scheme: o.scheme ?? .Default, criteria: o.criteria.clone(), greedy: o.greedy
+        delimiter: o.delimiter.clone(), nth: o.nth.clone(), with_nth: o.with_nth.clone(), sort: o.sort, tac: o.tac
+        read0: o.read0, ansi: o.ansi
+    }
+}
+
+/// Reads `fd` to its end and prints what matches. Says whether anything does.
+pub fn stream(fd: std.os.BorrowedFd, filter: [u8], options: bff.cli.Options) -> bool needs { std.os.Libc, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let config = config_of(options)
+    let task = Task {
+        search: bff.engine.Search.new(filter, config, [], config.separator(), 0, 0)
+        printer: Printer { separator: if options.print0 { '\0' } else { '\n' }, ansi: options.ansi, accept_nth: options.accept_nth.clone(), delimiter: options.delimiter.clone() }
+        separator: config.separator()
+        threads: bff.engine.thread_count(options.threads)
+    }
+    if options.print_query {
+        let line = filter.to_vec()
+        line.push(task.printer.separator)
+        if !std.sys.Stdio.write_out_or_broken_pipe(line)? { return false }
+    }
+    let input = Input { gather: bff.store.Gather.new(task.separator), tail: options.tail, held: [], first: options.header_lines, ended: false }
+    if !options.sort && !options.tac && !options.sync && options.tail == 0 { return task.print_at_once(fd, mut input)? }
+    task.print_sorted(fd, mut input)?
+}
+
+/// Prints matches as they are found, for input that never ends.
+priv fn Task.print_at_once(t: Task, fd: std.os.BorrowedFd, mut input: Input) -> bool needs { std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    let sieve = Sieve.new()
+    let found = false
+    let out: Vec<u8> = []
+    while move input.read(fd, true) is .Some(chunk) {
+        out.clear()
+        if !sieve.print(chunk, t.search, t.separator, input.first, t.printer, mut out) { continue }
+        found = true
+        // A reader that has seen enough is no error.
+        if !std.sys.Stdio.write_out_or_broken_pipe(out)? { break }
+    }
+    found
+}
+
+priv fn Task.print_sorted(t: Task, fd: std.os.BorrowedFd, mut input: Input) -> bool needs { std.os.Libc, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let alone = Sieve.new()
+    let chunks: u64 = 0
+    while chunks < ALONE || t.threads == 1 {
+        let .Some(chunk) = move input.next(fd) else { break }
+        alone.add(chunks, chunk, t.search, t.separator, input.first, t.printer)
+        chunks += 1
+    }
+    let found: Vec<Found> = [alone.finish()]
+    if t.threads > 1 && chunks == ALONE { chunks = t.spread(fd, mut input, mut found) }
+    if found.all({ f => f.entries.is_empty() }) { return false }
+    write_sorted(found, chunks, t.search.tac, t.threads)?
+    true
+}
+
+/// Searches the rest of the input on all threads. Returns the number of chunks.
+priv fn Task.spread(t: Task, fd: std.os.BorrowedFd, mut input: Input, mut found: Vec<Found>) -> u64 needs { std.os.Libc, std.tasks.Tasks } {
+    // Bounded, so that a fast input doesn't pile up.
+    let jobs = std.sync.Channel.new<Job>(2 * t.threads)
+    let chunks = ALONE
+    let first = std.sync.Atomic.new<u64>(input.first)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Found, std.tasks.NoError>>()
+        for _ in 0..t.threads { tasks.push_linear(fork { t.work(jobs, first) }) }
+        while move input.next(fd) is .Some(chunk) {
+            let _ = jobs.send(Job { number: chunks, chunk })
+            chunks += 1
+        }
+        jobs.close()
+        tasks.drain_with({ move x => found.push(std.tasks.Task.join_ok(move x)) })
+    }
+    jobs.release()
+    chunks
+}
+
+priv fn Task.work(t: Task, jobs: std.sync.Channel<Job>, first: std.sync.Atomic<u64>) -> Found {
+    let sieve = Sieve.new()
+    while move (try jobs.recv()) is .Ok(job) { sieve.add(job.number, job.chunk, t.search, t.separator, first.load(.Relaxed), t.printer) }
+    sieve.finish()
+}

@@ -1,0 +1,79 @@
+/// A rectangle of the screen with a cursor of its own.
+namespace bff.ui
+
+/// Text drawn past the edges is cut off. Sizes are never negative.
+@derive(Copy, Eq, Show)
+pub struct Area {
+    pub top: i64
+    pub left: i64
+    pub width: i64
+    pub height: i64
+    /// What blank cells look like.
+    pub pen: Pen = PLAIN
+    pub row: i64 = 0
+    pub column: i64 = 0
+}
+
+pub fn Area.new(top: i64, left: i64, width: i64, height: i64, pen: Pen) -> Area {
+    Area { top, left, width: std.num.max(width, 0), height: std.num.max(height, 0), pen }
+}
+
+pub fn Area.contains(a: Area, row: i64, column: i64) -> bool {
+    row >= a.top && row < a.top + a.height && column >= a.left && column < a.left + a.width
+}
+
+pub fn Area.move_to(mut a: Area, row: i64, column: i64) {
+    a.row = row
+    a.column = column
+}
+
+/// Draws one cell of `text`.
+pub fn Area.print_cell(mut a: Area, mut g: Grid, text: [u8], cell: bff.ansi.Cell, pen: Pen) {
+    let dim = pen.with(bff.cli.ATTR_DIM)
+    match cell.glyph {
+        .Text => if cell.width > 0 { a.put(mut g, text[cell.start..cell.end], cell.width, pen) },
+        .Tab => for _ in 0..cell.width { a.put(mut g, b" ", 1, pen) },
+        .Return => a.put(mut g, std.bytes.of_str(bff.ansi.RETURN_SIGN), 1, dim),
+        .Newline => a.put(mut g, std.bytes.of_str(bff.ansi.NEWLINE_SIGN), 1, dim),
+        .Invalid => a.put(mut g, std.bytes.of_str(bff.ansi.INVALID_SIGN), 1, pen),
+    }
+}
+
+/// Prints text at the cursor. Tab stops count from there.
+pub fn Area.print(mut a: Area, mut g: Grid, text: [u8], pen: Pen, tabstop: u64) {
+    loop (at: u64 = 0, column: u64 = 0) {
+        if at >= text.len || a.column >= a.width { break }
+        let cell = bff.ansi.cell_at(text, at, column, tabstop)
+        a.print_cell(mut g, text, cell, pen)
+        continue(cell.end, column + cell.width)
+    }
+}
+
+priv fn Area.put(mut a: Area, mut g: Grid, text: [u8], width: u64, pen: Pen) {
+    if a.row >= 0 && a.row < a.height && a.column + width.to_i64() <= a.width {
+        g.put(a.top + a.row, a.left + a.column, text, width, pen)
+    }
+    a.column += width.to_i64()
+}
+
+pub fn Area.repeat(mut a: Area, mut g: Grid, text: [u8], count: i64, pen: Pen) {
+    if text == b" " {
+        let n = std.num.min(count, a.width - a.column)
+        if n <= 0 { return }
+        if a.row >= 0 && a.row < a.height { g.fill(a.top + a.row, a.left + a.column, n, pen) }
+        a.column += n
+        return
+    }
+    for _ in 0..std.num.max(count, 0) { a.print(mut g, text, pen, 1) }
+}
+
+/// Clears from the cursor to the end of the row.
+pub fn Area.blank(mut a: Area, mut g: Grid) { a.repeat(mut g, b" ", a.width - a.column, a.pen) }
+
+pub fn Area.erase(a: Area, mut g: Grid) {
+    let area = a
+    for row in 0..a.height {
+        area.move_to(row, 0)
+        area.blank(mut g)
+    }
+}

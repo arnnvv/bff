@@ -1,0 +1,49 @@
+/// Which key of `--bind` a key press is.
+namespace bff.ui
+
+priv const MOTIONS: [(u32, bff.cli.Motion); 9] = [
+    (terminal.KEY_UP, .Up), (terminal.KEY_DOWN, .Down), (terminal.KEY_LEFT, .Left), (terminal.KEY_RIGHT, .Right),
+    (terminal.KEY_HOME, .Home), (terminal.KEY_END, .End), (terminal.KEY_DELETE, .Delete),
+    (terminal.KEY_PAGE_UP, .PageUp), (terminal.KEY_PAGE_DOWN, .PageDown),
+]
+
+priv fn is_letter(c: u32) -> bool { c >= 'a' && c <= 'z' }
+
+priv fn with_ctrl(c: u32, alt: bool) -> Option<bff.cli.Key> {
+    let lower = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+    if alt {
+        if lower == 'h' { return .Some(.CtrlAltBackspace) }
+        return if is_letter(lower) { .Some(.CtrlAlt(lower.to_u8())) } else { .None }
+    }
+    match lower {
+        'i' => .Some(.Tab),
+        'm' => .Some(.Enter),
+        'h' => .Some(.CtrlBackspace),
+        ' ' | '@' | '2' => .Some(.CtrlSpace),
+        '/' | '_' | '-' | '7' => .Some(.CtrlSlash),
+        '\\' | '4' => .Some(.CtrlBackslash),
+        ']' | '5' => .Some(.CtrlRightBracket),
+        '^' | '6' => .Some(.CtrlCaret),
+        _ => if is_letter(lower) { .Some(.Ctrl(lower.to_u8())) } else { .None },
+    }
+}
+
+/// `None` for keys that fzf has no name for.
+pub fn key_of(code: u32, mods: u8) -> Option<bff.cli.Key> {
+    let ctrl = mods & terminal.MOD_CTRL != 0
+    let alt = mods & terminal.MOD_ALT != 0
+    let shift = mods & terminal.MOD_SHIFT != 0
+    for (key, motion) in MOTIONS { if key == code { return .Some(.Motion { motion, ctrl, alt, shift }) } }
+    if code >= terminal.KEY_F1 && code < terminal.KEY_F1 + 12 { return .Some(.Function((code - terminal.KEY_F1 + 1).to_u8())) }
+    if code == terminal.KEY_ENTER { return .Some(if alt { .CtrlAlt('m') } else { .Enter }) }
+    if code == terminal.KEY_TAB { return .Some(if shift { .ShiftTab } else { .Tab }) }
+    if code == terminal.KEY_ESCAPE { return .Some(.Esc) }
+    if code == terminal.KEY_INSERT { return .Some(.Insert) }
+    if code == terminal.KEY_BACKSPACE {
+        return .Some(if ctrl && alt { .CtrlAltBackspace } else if ctrl { .CtrlBackspace } else if alt { .AltBackspace } else { .Backspace })
+    }
+    // The keys of the private use area, as Caps Lock, type nothing.
+    if code < 32 || code == 127 || (code >= 0xe000 && code < 0xf900) || code > 0x10ffff { return .None }
+    if ctrl { return with_ctrl(code, alt) }
+    .Some(if alt { .Alt(code) } else { .Char(code) })
+}

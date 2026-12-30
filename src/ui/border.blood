@@ -1,0 +1,113 @@
+/// Borders: which sides they have and how they are drawn.
+namespace bff.ui
+
+pub fn has_left(b: bff.cli.Border) -> bool {
+    !(b is .None | .Phantom | .Line | .Inline | .Right | .Top | .Bottom | .Horizontal)
+}
+
+pub fn has_right(b: bff.cli.Border) -> bool {
+    !(b is .None | .Phantom | .Line | .Inline | .Left | .Top | .Bottom | .Horizontal)
+}
+
+pub fn has_top(b: bff.cli.Border) -> bool {
+    !(b is .None | .Phantom | .Line | .Inline | .Left | .Right | .Bottom | .Vertical)
+}
+
+pub fn has_bottom(b: bff.cli.Border) -> bool {
+    !(b is .None | .Phantom | .Line | .Inline | .Left | .Right | .Top | .Vertical)
+}
+
+priv fn one(yes: bool) -> i64 { if yes { 1 } else { 0 } }
+
+pub fn border_lines(b: bff.cli.Border) -> i64 { one(has_top(b)) + one(has_bottom(b)) }
+
+/// Each side takes a blank column too.
+pub fn border_columns(b: bff.cli.Border) -> i64 { 2 * (one(has_left(b)) + one(has_right(b))) }
+
+priv struct Glyphs {
+    priv top: str, priv bottom: str, priv left: str, priv right: str
+    priv top_left: str, priv top_right: str, priv bottom_left: str, priv bottom_right: str
+    /// Where a line across meets the sides.
+    priv left_joint: str, priv right_joint: str
+}
+
+/// From characters between blanks, in the order of the fields.
+priv fn Glyphs.of(text: str) -> Glyphs {
+    let parts = text.split(" ")
+    Glyphs {
+        top: parts[0].clone(), bottom: parts[1].clone(), left: parts[2].clone(), right: parts[3].clone()
+        top_left: parts[4].clone(), top_right: parts[5].clone(), bottom_left: parts[6].clone(), bottom_right: parts[7].clone()
+        left_joint: parts[8].clone(), right_joint: parts[9].clone()
+    }
+}
+
+priv fn glyphs(b: bff.cli.Border, unicode: bool) -> Glyphs {
+    if !unicode { return Glyphs.of("- - | | + + + + + +") }
+    Glyphs.of(match b {
+        .Sharp => "─ ─ │ │ ┌ ┐ └ ┘ ├ ┤",
+        .Bold => "━ ━ ┃ ┃ ┏ ┓ ┗ ┛ ┣ ┫",
+        .Block => "▀ ▄ ▌ ▐ ▛ ▜ ▙ ▟ ▌ ▐",
+        .ThinBlock => "▔ ▁ ▏ ▕ 🭽 🭾 🭼 🭿 ▏ ▕",
+        .Double => "═ ═ ║ ║ ╔ ╗ ╚ ╝ ╠ ╣",
+        .Dashed => "╶ ╶ ┆ ┆ ╭ ╮ ╰ ╯ ├ ┤",
+        _ => "─ ─ │ │ ╭ ╮ ╰ ╯ ├ ┤",
+    })
+}
+
+/// An area with a border around its edge.
+@derive(Copy)
+pub struct Frame { pub area: Area, pub border: bff.cli.Border, pub pen: Pen, pub unicode: bool }
+
+/// Draws a line across, with these characters at the ends if the border has sides there.
+priv fn Frame.line(f: Frame, mut g: Grid, row: i64, line: str, left: str, right: str, pen: Pen) {
+    let a = f.area
+    a.move_to(row, 0)
+    if has_left(f.border) { a.print(mut g, left, pen, 1) }
+    a.repeat(mut g, line, a.width - a.column - one(has_right(f.border)), pen)
+    if has_right(f.border) { a.print(mut g, right, pen, 1) }
+}
+
+priv fn Frame.sides(f: Frame, mut g: Grid, look: Glyphs, from: i64, to: i64, pen: Pen) {
+    let a = f.area
+    for row in from..to {
+        if has_left(f.border) {
+            a.move_to(row, 0)
+            a.print(mut g, "${look.left} ", pen, 1)
+        }
+        if has_right(f.border) {
+            a.move_to(row, a.width - 2)
+            a.print(mut g, " ${look.right}", pen, 1)
+        }
+    }
+}
+
+pub fn Frame.draw(f: Frame, mut g: Grid) {
+    if f.area.height == 0 || f.border is .None | .Phantom { return }
+    let look = glyphs(f.border, f.unicode)
+    f.sides(mut g, look, one(has_top(f.border)), f.area.height - one(has_bottom(f.border)), f.pen)
+    if has_top(f.border) { f.line(mut g, 0, look.top, look.top_left, look.top_right, f.pen) }
+    if has_bottom(f.border) { f.line(mut g, f.area.height - 1, look.bottom, look.bottom_left, look.bottom_right, f.pen) }
+}
+
+/// A section inside a frame that is set off from the rest by a line across.
+@derive(Copy)
+pub struct Section {
+    /// Rows of the frame that the section takes.
+    pub from: i64
+    pub to: i64
+    /// The row of the line.
+    pub line: i64
+    /// The section is above the line.
+    pub above: bool
+    /// The section is next to the edge of the frame, which gets its colour.
+    pub outermost: bool
+    pub pen: Pen
+}
+
+pub fn Frame.draw_section(f: Frame, mut g: Grid, s: Section) {
+    let look = glyphs(f.border, f.unicode)
+    f.sides(mut g, look, s.from, s.to, s.pen)
+    if s.outermost && s.above { f.line(mut g, 0, look.top, look.top_left, look.top_right, s.pen) }
+    if s.outermost && !s.above { f.line(mut g, f.area.height - 1, look.bottom, look.bottom_left, look.bottom_right, s.pen) }
+    f.line(mut g, s.line, if s.above { look.bottom } else { look.top }, look.left_joint, look.right_joint, s.pen)
+}

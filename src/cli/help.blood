@@ -1,0 +1,188 @@
+namespace bff.cli
+
+/// The text of `--help`.
+pub const HELP: str = r##"bff finds lines in a list as you type: a drop-in replacement for fzf.
+
+Usage: bff [OPTIONS]
+
+  Reads the list from standard input, or walks the current directory if that is
+  a terminal. Prints the lines you accept. "bff --man" explains everything.
+
+  SEARCH
+    -e, --exact              Match words as they are, not fuzzily
+    +x, --no-extended        No search syntax: the whole query is one word
+    -i, --ignore-case        Ignore case
+    +i, --no-ignore-case     Respect case
+        --smart-case         Respect case if the query has capitals (default)
+        --scheme=SCHEME      What to prefer: default, path or history
+    -n, --nth=N[,..]         Fields to search: numbers or ranges like 2.. or ..-2
+        --with-nth=N[,..]    Fields to show, or a template like '{1}: {3..}'
+        --accept-nth=N[,..]  Fields to print when accepted, or a template
+    -d, --delimiter=REGEX    What separates fields (default: blanks, like awk)
+    +s, --no-sort            Keep the order of the input
+        --literal            Tell letters with accents from those without
+        --tail=NUM           Keep only the last NUM lines
+        --disabled           Don't search; the query is for your bindings
+        --tiebreak=CRI[,..]  Order of equal matches: length, chunk, pathname,
+                             begin, end, index (default: length)
+
+  INPUT/OUTPUT
+        --read0              Input items end with NUL instead of a newline
+        --print0             Output items end with NUL instead of a newline
+        --ansi               Show the colors in the input
+        --sync               Start once all input is read
+
+  GLOBAL STYLE
+        --style=PRESET       default, minimal or full[:BORDER]
+        --color=SPEC         dark, light, base16 or bw, and NAME:COLOR pairs
+        --no-color           No colors
+        --no-bold            No bold text
+
+  DISPLAY MODE
+        --height=[~][-]N[%]  Use N lines (or percent) below the cursor instead of
+                             the whole screen. -N leaves N lines free; ~ shrinks
+                             to fit the list.
+        --min-height=N[+]    Least lines for --height=N%; + makes room for borders
+                             and other parts (default: 10+)
+        --popup[=OPTS], --tmux[=OPTS]
+                             Accepted, but bff stays in the current window
+
+  LAYOUT
+        --layout=LAYOUT      default (prompt below), reverse or reverse-list
+        --margin=N           Space around the finder: ALL | TB,RL | T,RL,B | T,R,B,L
+        --padding=N          Space inside the border, likewise
+        --border[=STYLE]     Border around the finder: rounded, sharp, bold, block,
+                             thinblock, double, dashed, horizontal, vertical, top,
+                             bottom, left, right, line or none (default: rounded)
+        --border-label=TEXT  Text on the border
+        --border-label-pos=N[:bottom]
+                             Its column from the left, from the right if negative,
+                             or centered (default: 0)
+
+  LIST SECTION
+    -m, --multi[=MAX]        Select several items with tab and shift-tab
+        --highlight-line     Highlight the current line over the full width
+        --cycle              Wrap around at the ends of the list
+        --wrap[=MODE]        Wrap long lines, by char or word (default: char)
+        --wrap-sign=TEXT     Starts each wrapped part
+        --no-multi-line      Show items with newlines on one line
+        --raw                Show lines that don't match too, dimmed
+        --track              Stay on the current item when the list changes
+        --id-nth=N[,..]      Fields that identify an item after a reload
+        --tac                Reverse the input
+        --gap[=N]            Empty lines between items
+        --gap-line[=TEXT]    Draw a line in each gap
+        --freeze-left=N      Keep the first N fields visible when scrolling
+        --freeze-right=N     Keep the last N fields visible
+        --keep-right         Cut long lines on the left
+        --scroll-off=N       Lines to keep above and below the cursor (default: 0)
+        --no-hscroll         Don't scroll sideways to the match
+        --hscroll-off=N      Columns to keep right of the match (default: 10)
+        --jump-labels=CHARS  Labels for the jump action
+        --gutter=CHAR        Left edge of the list
+        --gutter-raw=CHAR    Left edge of lines that don't match, with --raw
+        --pointer=TEXT       Marks the current line
+        --marker=TEXT        Marks selected lines
+        --marker-multi-line=TEXT
+                             Three marks: first, middle and last line of an item
+        --ellipsis=TEXT      Where a line is cut (default: ··)
+        --tabstop=N          Width of a tab (default: 8)
+        --scrollbar[=CHARS]  Scrollbars of the list and the previews
+        --no-scrollbar       No scrollbars
+        --list-border[=STYLE], --list-label=TEXT, --list-label-pos=N
+                             Border around the list, as with --border
+
+  INPUT SECTION
+        --no-input           Hide the query
+        --prompt=TEXT        Before the query (default: '> ')
+        --info=STYLE         Counters: default, right, hidden, inline or
+                             inline-right, the last two with [:PREFIX]
+        --info-command=CMD   Writes the counters
+        --spinner=CHARS      Shown in turn while busy
+        --no-spinner         No spinner
+        --separator=TEXT     Line next to the counters
+        --no-separator       No such line
+        --ghost=TEXT         Shown while the query is empty
+        --filepath-word      Word movements stop at path separators
+        --input-border[=STYLE], --input-label=TEXT, --input-label-pos=N
+                             Border around the query, as with --border
+
+  PREVIEW WINDOW
+        --preview=CMD        Shows the output of CMD, where {} is the current line
+        --preview-window=OPT[,..]
+                             up, down, left, right or next; SIZE[%]; wrap,
+                             wrap-word, cycle, follow, info, hidden, each also
+                             with no in front; border-STYLE; +SCROLL[OFFSETS][/DENOM];
+                             ~HEADER_LINES; default; <SIZE(OTHER_LAYOUT)
+                             (default: right:50%)
+        --preview-border[=STYLE], --preview-label=TEXT, --preview-label-pos=N
+                             Border around the preview, as with --border
+        --preview-wrap-sign=TEXT
+                             --wrap-sign for the preview
+        --preview2=CMD       A second preview, next to the first. It has the same
+                             options: --preview2-window, --preview2-border,
+                             --preview2-label, --preview2-label-pos and
+                             --preview2-wrap-sign
+
+  HEADER AND FOOTER
+        --header=TEXT        Lines that stay above or below the list
+        --header-lines=N     The first N lines of the input are a header
+        --header-first       Header on the other side of the prompt
+        --header-border[=STYLE], --header-label=TEXT, --header-label-pos=N
+                             Border around the header; also inline
+        --header-lines-border[=STYLE]
+                             Border of its own for --header-lines
+        --footer=TEXT        Lines on the side away from the prompt
+        --footer-border[=STYLE], --footer-label=TEXT, --footer-label-pos=N
+                             Border around the footer; also inline (default: line)
+
+  SCRIPTING
+    -q, --query=TEXT         Start with this query
+    -1, --select-1           Accept at once if there is only one match
+    -0, --exit-0             Exit at once if there is no match
+    -f, --filter=TEXT        Print the matches of this query and exit
+        --print-query        Print the query first
+        --expect=KEYS        More keys that accept; prints which one it was
+
+  KEY/EVENT BINDING
+        --bind=BINDINGS      KEY:ACTION or EVENT:ACTION, separated by commas;
+                             ACTION+ACTION for several
+
+  ADVANCED
+        --with-shell=CMD     Shell and flags for all commands (default: $SHELL -c)
+        --threads=N          Search threads
+
+  DIRECTORY TRAVERSAL        Without input and FZF_DEFAULT_COMMAND
+        --walker=[file][,dir][,follow][,hidden]
+                             What to list (default: file,follow,hidden)
+        --walker-root=DIR [..]
+                             Where to start (default: .)
+        --walker-skip=DIRS   Directories to leave out (default: .git,node_modules)
+
+  HISTORY
+        --history=FILE       Remember queries in FILE; ctrl-p and ctrl-n go
+                             through them
+        --history-size=N     Most queries to remember (default: 1000)
+
+  SHELL INTEGRATION
+        --bash               Print the script for bash: eval "$(bff --bash)"
+        --zsh                Print the script for zsh: source <(bff --zsh)
+        --link=DIR           Make DIR/fzf run bff, for plugins that start fzf
+        --doctor             Show which programs, scripts and keys are active
+
+  OTHERS
+        --no-mouse           Leave the mouse to the terminal
+        --no-unicode         Draw with ASCII characters
+        --ambidouble         Box-drawing characters are two columns wide
+
+  HELP
+        --version            Show the version
+        --help               Show this text
+        --man                Show the manual
+        --compat             Show what differs from fzf
+
+  ENVIRONMENT VARIABLES
+    FZF_DEFAULT_COMMAND      Makes the list if standard input is a terminal
+    FZF_DEFAULT_OPTS         Options that come before those of the command line
+    FZF_DEFAULT_OPTS_FILE    File with options that come before those
+"##

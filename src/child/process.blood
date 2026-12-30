@@ -1,0 +1,199 @@
+/// Starting, watching and killing one process group. Commands are byte strings that need not be
+/// UTF-8, which `std.sys.Command` can't carry together with a pid, hence the C calls.
+namespace bff.child
+
+/// Big enough for `posix_spawn_file_actions_t`, `posix_spawnattr_t` and `sigset_t` of any system.
+@repr(C)
+priv struct Opaque { priv words: [u64; 48] }
+
+@derive(Copy)
+@repr(C)
+priv struct Pipe { priv read: i32, priv write: i32 }
+
+@derive(Copy)
+@repr(C)
+priv struct Watch { priv fd: i32, priv events: i16, priv ready: i16 }
+
+pub shareable extern service Posix {
+    priv fn actions_init(mut actions: Opaque) -> i32 = "posix_spawn_file_actions_init"
+    priv fn actions_destroy(mut actions: Opaque) -> i32 = "posix_spawn_file_actions_destroy"
+    priv fn actions_open(mut actions: Opaque, fd: i32, path: std.ffi.CStr, flags: i32, mode: u16) -> i32 = "posix_spawn_file_actions_addopen"
+    priv fn actions_dup(mut actions: Opaque, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2"
+    priv fn attributes_init(mut attributes: Opaque) -> i32 = "posix_spawnattr_init"
+    priv fn attributes_destroy(mut attributes: Opaque) -> i32 = "posix_spawnattr_destroy"
+    priv fn attributes_flags(mut attributes: Opaque, flags: i16) -> i32 = "posix_spawnattr_setflags"
+    priv fn attributes_group(mut attributes: Opaque, group: i32) -> i32 = "posix_spawnattr_setpgroup"
+    priv fn attributes_defaults(mut attributes: Opaque, signals: Opaque) -> i32 = "posix_spawnattr_setsigdefault"
+    priv fn spawn(mut pid: i32, program: std.ffi.CStr, actions: Opaque, attributes: Opaque, @ptr words: [u64], @ptr environment: [u64]) -> i32 = "posix_spawnp"
+    priv fn execve(program: std.ffi.CStr, @ptr words: [u64], @ptr environment: [u64]) -> i32 fails { std.os.Errno } = "execve"
+    priv fn pipe(mut ends: Pipe) -> i32 fails { std.os.Errno } = "pipe"
+    priv fn poll(@ptr mut watches: [Watch], count: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    priv fn kill(pid: i32, signal: i32) -> i32 = "kill"
+    priv fn waitpid(pid: i32, mut status: i32, options: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    priv fn dup2(from: i32, to: i32) -> i32 = "dup2"
+    priv fn isatty(fd: i32) -> i32 = "isatty"
+    priv fn signal(number: i32, handler: u64) -> u64 = "signal"
+}
+
+/// Signals that would end bff with the terminal left as it is, and that nobody means that way.
+priv fn stray_signals() -> [i32; 4] { if std.os.target() == .MacOs { [SIGPIPE, SIGALRM, 30, 31] } else { [SIGPIPE, SIGALRM, 10, 12] } }
+
+/// Makes bff ignore SIGPIPE, SIGALRM, SIGUSR1 and SIGUSR2. Its children don't inherit that.
+pub fn ignore_stray_signals() needs { Posix } { for number in stray_signals() { let _ = Posix.signal(number, IGNORE) } }
+
+priv const SIGINT: i32 = 2
+priv const SIGQUIT: i32 = 3
+priv const SIGPIPE: i32 = 13
+priv const SIGALRM: i32 = 14
+priv const DEFAULT: u64 = 0
+priv const IGNORE: u64 = 1
+priv const SET_GROUP: i16 = 2
+priv const SET_DEFAULTS: i16 = 4
+
+/// What a standard stream of a child is connected to.
+priv enum Stream {
+    Null
+    /// The write end of a pipe.
+    Pipe { fd: i32 }
+    /// bff's own.
+    Inherited
+    Terminal { path: str }
+}
+
+priv struct Streams { priv input: Stream, priv output: Stream, priv errors: Stream }
+
+/// Addresses of C strings, ended by a null.
+priv fn addresses(words: [Vec<u8>]) -> Vec<u64> needs { std.mem.Arena } fails { std.Malformed } {
+    let out: Vec<u64> = []
+    for word in words { out.push(std.ffi.CStr.from_bytes(word)?.as_ptr()) }
+    out.push(0)
+    out
+}
+
+/// The program and its arguments for running `command`.
+priv fn Shell.words(shell: Shell, command: [u8]) -> Vec<Vec<u8>> {
+    let words = [std.bytes.of_str(shell.program)].to_vec()
+    for argument in shell.args { words.push(std.bytes.of_str(argument)) }
+    words.push(command.to_vec())
+    words
+}
+
+priv fn connect(mut actions: Opaque, fd: i32, stream: Stream) needs { Posix, std.mem.Arena } fails { std.Malformed } {
+    let _ = match stream {
+        .Null => Posix.actions_open(mut actions, fd, std.ffi.cstr_static("/dev/null"), std.os.O_RDWR, 0),
+        .Pipe { fd: end } => Posix.actions_dup(mut actions, end, fd),
+        .Inherited => 0i32,
+        .Terminal(path) => Posix.actions_open(mut actions, fd, std.ffi.CStr.from_str(path)?, std.os.O_RDWR, 0),
+    }
+}
+
+/// Starts `command` and returns its pid. With `own_group` the pid is also its process group.
+priv fn spawn(shell: Shell, command: [u8], env: Env, streams: Streams, own_group: bool) -> i32 needs { Posix } fails { Failed } {
+    let actions = Opaque { words: [0; 48] }
+    let attributes = Opaque { words: [0; 48] }
+    let _ = Posix.actions_init(mut actions)
+    let _ = Posix.attributes_init(mut attributes)
+    defer {
+        let _ = Posix.actions_destroy(mut actions)
+        let _ = Posix.attributes_destroy(mut attributes)
+    }
+    let defaults = Opaque { words: [0; 48] }
+    defaults.words[0] = 1u64 << (SIGINT - 1).to_u64() | 1u64 << (SIGQUIT - 1).to_u64()
+    for number in stray_signals() { defaults.words[0] |= 1u64 << (number - 1).to_u64() }
+    let _ = Posix.attributes_defaults(mut attributes, defaults)
+    let _ = Posix.attributes_group(mut attributes, 0)
+    let _ = Posix.attributes_flags(mut attributes, if own_group { SET_DEFAULTS | SET_GROUP } else { SET_DEFAULTS })
+    let pid: i32 = 0
+    let code = provide { std.mem.Arena } {
+        try {
+            connect(mut actions, 0, streams.input)?
+            connect(mut actions, 1, streams.output)?
+            connect(mut actions, 2, streams.errors)?
+            let words = addresses(shell.words(command))?
+            let environment = addresses(env.words)?
+            Posix.spawn(mut pid, std.ffi.CStr.from_str(shell.program)?, actions, attributes, words, environment)
+        } catch {
+            std.Malformed { .. } => fail Failed { message: "the command contains a NUL" },
+        }
+    }
+    if code != 0 { fail Failed { message: "can't run ${std.sys.io_of(code, shell.program)}" } }
+    pid
+}
+
+/// Waits until the process ends, without giving up its pid.
+priv fn wait_exit(pid: i32) -> std.sys.Exit needs { std.sys.ProcSys } {
+    try {
+        match std.sys.wait_no_reap(std.sys.P_PID, pid, false)? {
+            .Some(ended) => ended.exit,
+            .None => .Unknown,
+        }
+    } catch { std.sys.IoError { .. } => .Unknown }
+}
+
+/// Gives up the pid of a process that has ended.
+priv fn reap(pid: i32) needs { Posix } {
+    let status: i32 = 0
+    while (try Posix.waitpid(pid, mut status, 0)) is .Err(std.os.Errno { code }) {
+        if code != std.os.EINTR { return }
+    }
+}
+
+priv fn open_pipe() -> Pipe needs { Posix, std.os.Libc } fails { Failed } {
+    let ends = Pipe { read: 0, write: 0 }
+    try {
+        let _ = Posix.pipe(mut ends)?
+        std.sys.close_on_exec(ends.read)?
+        std.sys.close_on_exec(ends.write)?
+    } catch { std.os.Errno { code } => fail Failed { message: "can't open a pipe: ${std.sys.io_of(code, "")}" } }
+    ends
+}
+
+priv fn close_fd(fd: i32) needs { std.os.Libc } { std.os.close_quiet(std.os.from_raw(fd)) }
+
+/// `/dev/tty` unless `fd` is already a terminal.
+priv fn terminal_or_own(fd: i32, tty: str) -> Stream needs { Posix } {
+    if Posix.isatty(fd) == 1 { .Inherited } else { .Terminal(tty.clone()) }
+}
+
+/// Runs an `execute` command on the terminal `tty` and waits for it. The caller has already given up
+/// raw mode and the alternate screen. The command stays in bff's process group, so that it owns the
+/// terminal and Ctrl-Z stops both; Ctrl-C reaches only the command.
+pub fn run_foreground(shell: Shell, move command: Command, env: Env, tty: str) -> std.sys.Exit needs { Posix, std.os.Libc, std.sys.ProcSys } fails { Failed } {
+    defer remove_files(command.files)
+    let interrupt = Posix.signal(SIGINT, IGNORE)
+    let quit = Posix.signal(SIGQUIT, IGNORE)
+    defer {
+        let _ = Posix.signal(SIGINT, interrupt)
+        let _ = Posix.signal(SIGQUIT, quit)
+    }
+    let streams = Streams { input: .Terminal(tty.clone()), output: terminal_or_own(1, tty), errors: terminal_or_own(2, tty) }
+    let pid = spawn(shell, command.text, env, streams, false)?
+    let exit = wait_exit(pid)
+    reap(pid)
+    exit
+}
+
+/// Replaces bff with the command. Returns only if that fails, with the exit status to use. The
+/// caller has already restored the terminal and shut down the `Runner`. Temporary files stay,
+/// because the command still needs them; fzf leaves them too.
+pub fn become(shell: Shell, command: Command, env: Env, tty: str) -> (u8, str) needs { Posix, std.os.Libc, std.sys.Env, std.sys.Fs } {
+    let .Some(program) = std.sys.which(shell.program, .BinaryOnly) else { return (127, "${shell.program}: not found") }
+    // The command reads the terminal, not what is left of the items.
+    if (try std.os.open(tty, std.os.O_RDWR | std.os.O_CLOEXEC, 0)) is .Ok(fd) {
+        let raw = std.os.into_raw(move fd)
+        let _ = Posix.dup2(raw, 0)
+        close_fd(raw)
+    }
+    provide { std.mem.Arena } {
+        try {
+            let words = addresses(shell.words(command.text))?
+            let environment = addresses(env.words)?
+            for number in stray_signals() { let _ = Posix.signal(number, DEFAULT) }
+            let _ = Posix.execve(std.ffi.CStr.from_str(program)?, words, environment)?
+            (126, "")
+        } catch {
+            std.Malformed { .. } => (126, "the command contains a NUL"),
+            std.os.Errno { code } => (126, "${std.sys.io_of(code, program)}"),
+        }
+    }
+}

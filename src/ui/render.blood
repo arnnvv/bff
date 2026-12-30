@@ -1,0 +1,338 @@
+/// Draws the state. Nothing here changes it or talks to the terminal.
+namespace bff.ui
+
+/// `g` is blank.
+pub fn render(s: State, mut g: Grid) {
+    s.draw_frames(mut g)
+    s.draw_labels(mut g)
+    s.draw_list(mut g)
+    s.draw_header(mut g)
+    s.draw_footer(mut g)
+    s.draw_input(mut g)
+    s.draw_preview(mut g)
+}
+
+priv fn State.draw_frames(s: State, mut g: Grid) {
+    let w = s.windows
+    for frame in [w.outer, w.list_frame, w.input_frame, w.header_frame, w.header_lines_frame, w.footer_frame, w.preview_frame] {
+        if frame is .Some(f) {
+            Area { pen: Pen { attributes: 0, ..f.pen }, ..f.area }.erase(mut g)
+            f.draw(mut g)
+        }
+    }
+    Area { pen: Pen { attributes: 0, ..s.palette.normal }, ..w.list }.erase(mut g)
+    if w.list_frame is .Some(f) { for section in w.sections { f.draw_section(mut g, section) } }
+    for area in [w.input, w.header, w.header_lines, w.footer, w.preview] { if area is .Some(a) { a.erase(mut g) } }
+}
+
+// Labels
+
+priv fn draw_label(mut g: Grid, area: Area, row: i64, label: bff.cli.Label, pen: Pen, tabstop: u64) {
+    if label.text.is_empty() || area.height == 0 { return }
+    let text = Styled.of(label.text.split("\n")[0])
+    let width = bff.ansi.width(text.text, 0, tabstop).to_i64()
+    let column = if label.column == 0 { (area.width - width) / 2 }
+        else if label.column < 0 { area.width + label.column + 1 - width }
+        else { std.num.min(label.column - 1, area.width - width) }
+    let a = area
+    a.move_to(row, std.num.max(column, 0))
+    a.print_styled(mut g, text, .{ from: 0, to: text.text.len() }, Ink.plain(pen), 0, tabstop)
+}
+
+/// On the top line of the frame, or else on the bottom one.
+priv fn draw_frame_label(mut g: Grid, frame: Option<Frame>, label: bff.cli.Label, pen: Pen, tabstop: u64) {
+    let .Some(f) = frame else { return }
+    if !has_top(f.border) && !has_bottom(f.border) { return }
+    let below = !has_top(f.border) || (label.bottom && has_bottom(f.border))
+    draw_label(mut g, f.area, if below { f.area.height - 1 } else { 0 }, label, pen, tabstop)
+}
+
+priv fn State.draw_labels(s: State, mut g: Grid) {
+    let w = s.windows
+    let p = s.palette
+    let tab = s.o.tabstop
+    let list_pen = p.pen(.ListLabel, .ListBg)
+    // At the edge of a section the label has the section's background.
+    for section in w.sections { if section.outermost && section.above != s.o.list_label.bottom { list_pen = Pen { bg: section.pen.bg, ..list_pen } } }
+    draw_frame_label(mut g, w.list_frame, s.o.list_label, list_pen, tab)
+    draw_frame_label(mut g, w.outer, s.o.border_label, p.pen(.BorderLabel, .Bg), tab)
+    draw_frame_label(mut g, w.preview_frame, s.o.preview.label, p.pen(.PreviewLabel, .PreviewBg), tab)
+    draw_frame_label(mut g, w.input_frame, s.o.input_label, p.pen(.InputLabel, .InputBg), tab)
+    draw_frame_label(mut g, w.header_frame, s.o.header_label, p.pen(.HeaderLabel, .HeaderBg), tab)
+    draw_frame_label(mut g, w.footer_frame, s.o.footer_label, p.pen(.FooterLabel, .FooterBg), tab)
+    let .Some(frame) = w.list_frame else { return }
+    if w.header_section is .Some(i) { draw_label(mut g, frame.area, w.sections[i].line, s.o.header_label, p.pen(.HeaderLabel, .HeaderBg), tab) }
+    if w.footer_section is .Some(i) { draw_label(mut g, frame.area, w.sections[i].line, s.o.footer_label, p.pen(.FooterLabel, .FooterBg), tab) }
+}
+
+// The list
+
+/// The row of the list area for a line counted from the prompt: first the input, then the header and the items.
+pub fn State.list_row(s: State, line: i64) -> i64 {
+    let around = s.input_rows_in_list() + s.header_rows_in_list()
+    match s.o.layout {
+        .Default => s.windows.list.height - line - 1,
+        .Reverse => line,
+        .ReverseList => if line < around { s.windows.list.height - line - 1 } else { line - around },
+    }
+}
+
+priv fn State.cutting(s: State, wrapped: bool, for_items: bool) -> Cutting {
+    let dots = s.o.ellipsis ?? (if s.o.unicode { "··" } else { ".." })
+    Cutting {
+        ellipsis: std.bytes.of_str(dots), scroll: s.o.hscroll, scroll_margin: s.o.hscroll_off
+        // Without a query the matches say nothing about what matters.
+        keep_right: s.o.keep_right && (!for_items || s.editor.text.is_empty())
+        wrapped, tabstop: s.o.tabstop
+    }
+}
+
+/// The pens of an item, and the one that fills the rest of its line.
+priv fn State.ink_of(s: State, row: Row, current: bool, alternate: Option<bff.cli.Color>) -> (Ink, Pen) {
+    let p = s.palette
+    let nth = p.theme.get(.Nth).attributes
+    let own_selected = s.o.theme.get(.SelectedFg).attributes
+    let base = if current { p.current } else if row.selected { p.selected } else { p.normal }
+    let matched = if current { p.current_matched } else if row.selected { p.selected_matched } else { p.matched }
+    let match_bg: bff.cli.Part = if current { .CurrentMatchBg } else if row.selected { .SelectedMatchBg } else { .MatchBg }
+    if current && row.selected { base.attributes = merge_attributes(merge_attributes(p.normal.attributes, own_selected), p.current.attributes) }
+    if alternate is .Some(bg) && !current {
+        base.bg = bg
+        matched.bg = bg
+    }
+    let field = base.with(nth)
+    if row.selected { field = field.with(own_selected) }
+    if current { field = field.with(p.theme.get(.CurrentFg).attributes) }
+    if s.is_whole_line() && nth & bff.cli.ATTR_REGULAR != 0 {
+        base.attributes = merge_attributes(p.normal.attributes, nth)
+        if current { base = base.with(p.theme.get(.CurrentFg).attributes) }
+    }
+    let faded: Option<bff.cli.Style> = if row.matches { .None } else { .Some(p.theme.get(.Nomatch)) }
+    (Ink { base, matched, match_bg: p.theme.get(match_bg).color, field, faded, colored: p.theme.colored }, base)
+}
+
+/// The marker for one of an item's rows, which shows if the item goes on above or below.
+priv fn State.marker_for(s: State, row: Row, part: u64) -> str {
+    let whole: str = (s.o.marker ?? "").clone()
+    if s.o.marker_multi.len() < 3 { return whole }
+    let last = row.parts.len() - 1
+    let at_top = part == 0 && !row.cut_top
+    let at_bottom = part == last && (row.cut_top || !row.more)
+    if at_top && at_bottom { return whole }
+    s.o.marker_multi[if at_top { 0 } else if at_bottom { 2 } else { 1 }].clone()
+}
+
+priv fn State.draw_gutter(s: State, mut a: Area, mut g: Grid, current: bool, alternate: bool) {
+    let given = if s.o.raw { s.o.gutter_raw.clone() } else { s.o.gutter.clone() }
+    let sign = given.clone() ?? (if s.o.raw { if s.o.unicode { "▖" } else { ":" } } else if s.o.unicode { "▌" } else { " " })
+    let p = s.palette
+    // Only the default gutter without Unicode is a background.
+    let blank = given is .None && !s.o.raw && !s.o.unicode
+    let pen = if current { p.current_empty }
+        else if blank { if alternate { p.alternate_blank_gutter } else { p.blank_gutter } }
+        else if alternate { p.alternate_gutter } else { p.gutter }
+    // As wide as the pointer.
+    let width = s.pointer_width()
+    let used = a.column
+    if width > 0 { a.print(mut g, if current { " " } else { sign }, pen, 1) }
+    a.repeat(mut g, b" ", width - (a.column - used), pen)
+}
+
+priv fn State.draw_row(s: State, mut g: Grid, row: Row, index: u64) {
+    let current = row.position == s.cursor
+    let alternate_color = s.palette.theme.get(.AltBg).color
+    let striped = index % 2 == 1
+    let label: Option<str> = .None
+    let extra: i64 = 0
+    let bg: Option<bff.cli.Color> = .None
+    if !(s.jumping is .Off) {
+        if index < s.o.jump_labels.len() {
+            label = .Some(s.o.jump_labels[index..index + 1].clone())
+            extra = one(s.pointer_width() == 0)
+            if !(alternate_color is .Unset) { if striped { bg = .Some(alternate_color) } }
+            else if !striped { bg = .Some(s.palette.theme.get(.CurrentBg).color) }
+        }
+    } else {
+        if current { label = .Some((s.o.pointer ?? "").clone()) }
+        let selected_bg = row.selected && s.palette.selected.bg != s.palette.normal.bg
+        if !selected_bg && !(alternate_color is .Unset) && striped { bg = .Some(alternate_color) }
+    }
+    let (ink, fill) = s.ink_of(row, current, bg)
+    let first = s.input_rows_in_list() + s.header_rows_in_list() + row.line.to_i64()
+    let count = row.parts.len()
+    let whole_line = s.o.highlight_line && (current || row.selected || bg is .Some(_))
+    for i in 0..count {
+        let line = first + if s.o.layout is .Default { count - 1 - i } else { i }.to_i64()
+        let a = s.windows.list
+        a.move_to(s.list_row(line), 0)
+        if label is .Some(text) && !text.is_empty() {
+            let pen = if current { s.palette.current_pointer } else { s.palette.pointer }
+            let from = a.column
+            a.print(mut g, text, pen, 1)
+            a.repeat(mut g, b" ", s.pointer_width() - (a.column - from), pen)
+        } else {
+            s.draw_gutter(mut a, mut g, current, striped)
+        }
+        let marker_pen = if current { s.palette.current_marker } else { s.palette.marker }
+        if row.selected { a.print(mut g, s.marker_for(row, i), marker_pen, 1) }
+        else { a.repeat(mut g, b" ", s.marker_width(), if current { s.palette.current_empty } else { a.pen }) }
+        let room = a.width - s.pointer_width() - s.marker_width() - s.bar_width()
+        if room <= 0 { continue }
+        let wrapped = if i == 0 { row.continued } else { !ends_line(row.text.text, row.parts[i - 1]) }
+        if wrapped {
+            let sign = wrap_sign(s.o)
+            let width = std.num.min(bff.ansi.width(std.bytes.of_str(sign), 0, 1).to_i64(), room)
+            let part = Area { width: std.num.min(a.column + width, a.width), ..a }
+            part.print(mut g, sign, ink.base.with(bff.cli.ATTR_DIM), 1)
+            a.column += width
+            room -= width
+        }
+        let range = row.parts[i]
+        // The newline at the end is shown only by the break, except on the very last row.
+        if ends_line(row.text.text, range) && (i + 1 < count || row.more) { range = .{ from: range.from, to: range.to - 1 } }
+        let used = a.print_row(mut g, row.text, range, s.frozen(row.text.text), ink, s.cutting(s.o.wrap, true), room.to_u64()).to_i64()
+        if whole_line { a.repeat(mut g, b" ", room - used - extra, Pen { ..fill }) }
+    }
+}
+
+priv fn ends_line(text: [u8], range: Range) -> bool { range.to > range.from && text[range.to - 1] == '\n' }
+
+/// The part of an item between its frozen fields.
+priv fn State.frozen(s: State, text: [u8]) -> Range {
+    let all = Range { from: 0, to: text.len }
+    if !s.o.hscroll || s.o.wrap || (s.o.freeze_left == 0 && s.o.freeze_right == 0) { return all }
+    let fields = bff.fields.split(text, s.o.delimiter)
+    if fields.is_empty() { return all }
+    let left: u64 = 0
+    if s.o.freeze_left > 0 {
+        let field = fields[std.num.min(s.o.freeze_left, fields.len()) - 1]
+        left = field.start + field.text.len() - bff.text.trailing_spaces(field.text)
+    }
+    let right = std.u64.MAX
+    if s.o.freeze_right > 0 {
+        let first = std.num.max(less(fields.len(), s.o.freeze_right), s.o.freeze_left)
+        if first < fields.len() { right = fields[first].start }
+    }
+    let ranges = byte_ranges(text, [.{ start: 0, end: left }])
+    let from = if ranges.is_empty() { 0 } else { ranges[0].to }
+    if right == std.u64.MAX { return .{ from, to: text.len } }
+    let before = byte_ranges(text, [.{ start: 0, end: right }])
+    .{ from, to: std.num.max(if before.is_empty() { 0 } else { before[0].to }, from) }
+}
+
+priv fn State.draw_list(s: State, mut g: Grid) {
+    if s.windows.list.width <= 0 { return }
+    for i in 0..s.shown.len() {
+        s.draw_row(mut g, s.shown[i], i)
+        s.draw_gap(mut g, s.shown[i])
+    }
+    let start = s.input_rows_in_list() + s.header_rows_in_list()
+    if !s.has_scrollbar() { return }
+    for line in s.bar.0..s.bar.0 + s.bar.1 {
+        let a = s.windows.list
+        a.move_to(s.list_row(start + line), a.width - 1)
+        a.print(mut g, scrollbar_sign(s.o), s.palette.pen(.Scrollbar, .ListBg), 1)
+    }
+}
+
+priv fn scrollbar_sign(o: bff.cli.Options) -> str {
+    if o.scrollbar is .Some(text) { return std.text.from_utf8_lossy(first_glyph(std.bytes.of_str(text))) }
+    if o.unicode { "│" } else { "|" }
+}
+
+/// `--scrollbar` takes one character for the list and another one for the preview.
+priv fn first_glyph(text: [u8]) -> [u8] from { text } { if text.is_empty() { text } else { text[0..std.text.next_grapheme_bytes(text, 0)] } }
+
+priv fn preview_scrollbar_sign(o: bff.cli.Options) -> str {
+    let .Some(text) = o.scrollbar else { return scrollbar_sign(o) }
+    let bytes = std.bytes.of_str(text)
+    let first = first_glyph(bytes).len
+    if first < bytes.len() { std.text.from_utf8_lossy(bytes.view_of()[first..]) } else { scrollbar_sign(o) }
+}
+
+priv fn State.draw_gap(s: State, mut g: Grid, row: Row) {
+    let first = row.line + row.parts.len()
+    for i in 0..s.o.gap {
+        if first + i >= s.list_rows() { return }
+        let a = s.windows.list
+        a.move_to(s.list_row(s.input_rows_in_list() + s.header_rows_in_list() + (first + i).to_i64()), 0)
+        s.draw_gutter(mut a, mut g, false, false)
+        a.repeat(mut g, b" ", s.marker_width(), a.pen)
+        if i + 1 < s.o.gap { continue }
+        if s.o.gap_line is .Some(text) && !text.is_empty() {
+            draw_filler(mut a, mut g, text, a.width - a.column - 1, s.palette.pen(.GapLine, .ListBg), s.o.tabstop)
+        }
+    }
+}
+
+/// Repeats a text that may have colours until `width` columns are filled.
+priv fn draw_filler(mut a: Area, mut g: Grid, text: str, width: i64, pen: Pen, tabstop: u64) {
+    let styled = Styled.of(text)
+    let one_width = bff.ansi.width(styled.text, 0, tabstop).to_i64()
+    if one_width == 0 { return }
+    let part = Area { width: std.num.min(a.column + width, a.width), ..a }
+    while part.column < part.width { part.print_styled(mut g, styled, .{ from: 0, to: styled.text.len() }, Ink.plain(pen), 0, tabstop) }
+    a.column += std.num.max(width, 0)
+}
+
+// Header and footer
+
+/// Columns that a section is indented by, so that its text lines up with the items.
+pub fn State.indent(s: State, border: bff.cli.Border) -> i64 {
+    let list_left = has_left(s.o.list_border)
+    let base = s.pointer_width() + s.marker_width() + 2 * one(list_left)
+    if has_left(border) || (border is .Inline && list_left) { std.num.max(base - 2, 0) } else { base }
+}
+
+priv fn State.draw_section_line(s: State, mut g: Grid, area: Area, row: i64, line: Styled, indent: i64, pen: Pen) {
+    if row < 0 || row >= area.height { return }
+    let a = area
+    a.move_to(row, indent)
+    let room = area.width - indent - s.bar_width()
+    if room <= 0 { return }
+    let whole = Range { from: 0, to: line.text.len() }
+    let _ = a.print_row(mut g, line, whole, whole, Ink.plain(pen), s.cutting(false, false), room.to_u64())
+}
+
+priv fn State.draw_header(s: State, mut g: Grid) {
+    if !s.header_shown { return }
+    let pen = s.palette.pen(.Header, .HeaderBg)
+    let w = s.windows
+    let from_top = s.o.layout is .Reverse
+    let fixed = s.header.len().to_i64()
+    let indent = s.pointer_width() + s.marker_width()
+    if w.header is .None && w.header_lines is .None {
+        if s.o.header_border is .Inline { return }
+        // Part of the list area, next to the input.
+        let start = s.input_rows_in_list()
+        for i in 0..s.header.len() {
+            let line = start + if from_top { i.to_i64() } else { fixed - 1 - i.to_i64() }
+            s.draw_section_line(mut g, w.list, s.list_row(line), s.header[i], indent, pen)
+        }
+        for i in 0..s.header_lines.len() {
+            s.draw_section_line(mut g, w.list, s.list_row(start + fixed + i.to_i64()), s.header_lines[i], indent, pen)
+        }
+        return
+    }
+    if w.header is .Some(area) {
+        for i in 0..s.header.len() + if w.header_lines is .None { s.header_lines.len() } else { 0 } {
+            let at = i.to_i64()
+            let line = if at < fixed { if from_top { at } else { fixed - 1 - at } } else { at }
+            let row = if from_top { line } else { area.height - 1 - line }
+            s.draw_section_line(mut g, area, row, if at < fixed { s.header[i] } else { s.header_lines[i - s.header.len()] }, s.indent(s.o.header_border), pen)
+        }
+    }
+    if w.header_lines is .Some(area) {
+        for i in 0..s.header_lines.len() {
+            let row = if s.o.layout is .Default { area.height - 1 - i.to_i64() } else { i.to_i64() }
+            s.draw_section_line(mut g, area, row, s.header_lines[i], s.indent(w.header_lines_border), pen)
+        }
+    }
+}
+
+priv fn State.draw_footer(s: State, mut g: Grid) {
+    let .Some(area) = s.windows.footer else { return }
+    for i in 0..std.num.min(s.footer.len(), area.height.to_u64()) {
+        s.draw_section_line(mut g, area, i.to_i64(), s.footer[i], s.indent(s.o.footer_border), s.palette.pen(.Footer, .FooterBg))
+    }
+}

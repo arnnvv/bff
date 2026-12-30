@@ -1,0 +1,426 @@
+/// `--bind`: which keys and events do what.
+///
+/// Arguments of actions may hold any of the characters that separate bindings and actions, so they
+/// are blanked out first. The blanked copy has the same length and says where to cut the original.
+namespace bff.cli
+
+/// Stand for a `:`, `,` or `+` that is a key, in blanked text.
+priv const MASKED_COLON: u32 = 0
+priv const MASKED_COMMA: u32 = 1
+priv const MASKED_PLUS: u32 = 2
+
+priv fn unmasked(c: u32) -> u32 {
+    match c {
+        MASKED_COLON => ':',
+        MASKED_COMMA => ',',
+        MASKED_PLUS => '+',
+        _ => c,
+    }
+}
+
+/// Fields that have the actions `change-X`, `transform-X` and `bg-transform-X`. Where one name
+/// starts another, the longer one is first.
+priv const FIELDS: [(str, Field); 18] = [
+    ("query", .Query), ("prompt", .Prompt), ("border-label", .BorderLabel), ("list-label", .ListLabel),
+    ("preview2-label", .PreviewLabel(.Second)), ("preview-label", .PreviewLabel(.First)),
+    ("input-label", .InputLabel), ("header-label", .HeaderLabel), ("footer-label", .FooterLabel),
+    ("header-lines", .HeaderLines), ("header", .Header), ("footer", .Footer), ("search", .Search),
+    ("with-nth", .WithNth), ("nth", .Nth), ("pointer", .Pointer), ("ghost", .Ghost),
+    ("info-command", .InfoCommand),
+]
+
+/// Other actions that take an argument, the longer name first.
+priv const COMMANDS: [str; 22] = [
+    "become", "execute-multi", "execute-silent", "execute", "reload-sync", "reload", "preview2", "preview",
+    "bg-transform", "transform", "change-preview2-window", "change-preview-window", "change-preview2",
+    "change-preview", "change-multi", "rebind", "unbind", "toggle-bind", "pos", "put", "print", "search",
+]
+
+/// The length of the action name at the start of the text that may take an argument, or 0.
+priv fn argument_name(text: str) -> u64 {
+    for prefix in ["change-", "bg-transform-", "transform-"] {
+        if !starts_with_fold(text, prefix) { continue }
+        for (name, _) in FIELDS {
+            if starts_with_fold(text[prefix.len()..], name) { return prefix.len() + name.len() }
+        }
+    }
+    for name in COMMANDS { if starts_with_fold(text, name) { return name.len() } }
+    if starts_with_fold(text, "trigger") { 7 } else { 0 }
+}
+
+priv fn starts_with_fold(text: str, prefix: str) -> bool {
+    if text.len() < prefix.len() { return false }
+    for i in 0..prefix.len() { if std.text.ascii_lower(text.byte(i)) != prefix.byte(i) { return false } }
+    true
+}
+
+/// What ends an argument that starts with `open`, or none if it can't start one.
+priv fn closing(open: u8) -> Option<u8> {
+    match open {
+        '(' => .Some(')'),
+        '{' => .Some('}'),
+        '[' => .Some(']'),
+        '<' => .Some('>'),
+        '~' | '!' | '@' | '#' | '$' | '%' | '^' | '&' | '*' | ';' | '/' | '|' => .Some(open),
+        _ => .None,
+    }
+}
+
+/// The end of the argument at `from`: past the first closing character before a `+`, a `,` or the end.
+priv fn argument_end(text: str, from: u64, close: u8) -> Option<u64> {
+    for at in from + 1..text.len() {
+        if text.byte(at) != close { continue }
+        if at + 1 == text.len() || text.byte(at + 1) == '+' || text.byte(at + 1) == ',' { return .Some(at + 1) }
+    }
+    .None
+}
+
+/// The text with arguments blanked out and separators that are keys replaced.
+priv fn mask_arguments(text: str) -> str {
+    let out = std.text.Builder.new()
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let separator = text.byte(at)
+        let name = if separator == ':' || separator == '+' { argument_name(text[at + 1..]) } else { 0 }
+        at += 1 + name
+        if name == 0 || at >= text.len() { continue }
+        let end = if text.byte(at) == ':' {
+            text.len()
+        } else {
+            let close = closing(text.byte(at)) ?? continue
+            argument_end(text, at, close) ?? break
+        }
+        out.push_str(text[copied..at])
+        for _ in at..end { out.push_byte(' ') }
+        at = end
+        copied = end
+    }
+    out.push_str(text[copied..])
+    let colon = std.text.from_scalar(MASKED_COLON)
+    let comma = std.text.from_scalar(MASKED_COMMA)
+    let plus = std.text.from_scalar(MASKED_PLUS)
+    out.finish()
+        .replace(",,,", ",$comma,")
+        .replace(",:,", ",$colon,")
+        .replace("::", "$colon:")
+        .replace(",:", "$comma:")
+        .replace("+:", "$plus:")
+}
+
+/// Actions without an argument, by their name with `preview2` written as `preview`.
+priv fn plain_actions(name: str, pane: Pane) -> Option<Vec<Action>> {
+    .Some(match name {
+        "ignore" => [.Ignore],
+        "beginning-of-line" => [.BeginningOfLine],
+        "abort" => [.Abort],
+        "accept" => [.Accept],
+        "accept-non-empty" => [.AcceptNonEmpty],
+        "accept-or-print-query" => [.AcceptOrPrintQuery],
+        "print-query" => [.PrintQuery],
+        "refresh-preview" => [.RefreshPreview(pane)],
+        "replace-query" => [.ReplaceQuery],
+        "backward-char" => [.BackwardChar],
+        "backward-delete-char" => [.BackwardDeleteChar],
+        "backward-delete-char/eof" => [.BackwardDeleteCharEof],
+        "backward-word" => [.BackwardWord],
+        "backward-subword" => [.BackwardSubword],
+        "clear-screen" => [.ClearScreen],
+        "delete-char" => [.DeleteChar],
+        "delete-char/eof" => [.DeleteCharEof],
+        "deselect" => [.Deselect],
+        "end-of-line" => [.EndOfLine],
+        "cancel" => [.Cancel],
+        "clear-query" => [.ClearQuery],
+        "clear-multi" | "clear-selection" => [.ClearSelection],
+        "forward-char" => [.ForwardChar],
+        "forward-word" => [.ForwardWord],
+        "forward-subword" => [.ForwardSubword],
+        "jump" => [.Jump],
+        "jump-accept" => [.JumpAccept],
+        "kill-line" => [.KillLine],
+        "kill-word" => [.KillWord],
+        "kill-subword" => [.KillSubword],
+        "unix-line-discard" | "line-discard" => [.UnixLineDiscard],
+        "unix-word-rubout" | "word-rubout" => [.UnixWordRubout],
+        "yank" => [.Yank],
+        "backward-kill-word" => [.BackwardKillWord],
+        "backward-kill-subword" => [.BackwardKillSubword],
+        "toggle-down" => [.Toggle, .Down],
+        "toggle-up" => [.Toggle, .Up],
+        "toggle-in" => [.ToggleIn],
+        "toggle-out" => [.ToggleOut],
+        "toggle-all" => [.ToggleAll],
+        "toggle-search" => [.ToggleSearch],
+        "toggle-track" => [.ToggleTrack],
+        "toggle-track-current" => [.ToggleTrackCurrent],
+        "toggle-input" => [.ToggleInput],
+        "hide-input" => [.HideInput],
+        "show-input" => [.ShowInput],
+        "toggle-header" => [.ToggleHeader],
+        "toggle-wrap" => [.ToggleWrap],
+        "toggle-wrap-word" => [.ToggleWrapWord],
+        "toggle-zoom" => [.ToggleZoom],
+        "toggle-multi-line" => [.ToggleMultiLine],
+        "toggle-hscroll" => [.ToggleHscroll],
+        "toggle-raw" => [.ToggleRaw],
+        "enable-raw" => [.EnableRaw],
+        "disable-raw" => [.DisableRaw],
+        "show-header" => [.ShowHeader],
+        "hide-header" => [.HideHeader],
+        "track" | "track-current" => [.TrackCurrent],
+        "untrack-current" => [.UntrackCurrent],
+        "select" => [.Select],
+        "select-all" => [.SelectAll],
+        "deselect-all" => [.DeselectAll],
+        "close" => [.Close],
+        "toggle" => [.Toggle],
+        "down" => [.Down],
+        "down-match" => [.DownMatch],
+        "up" => [.Up],
+        "up-match" => [.UpMatch],
+        "first" | "top" => [.First],
+        "last" => [.Last],
+        "best" => [.Best],
+        "page-up" => [.PageUp],
+        "page-down" => [.PageDown],
+        "half-page-up" => [.HalfPageUp],
+        "half-page-down" => [.HalfPageDown],
+        "prev-history" | "previous-history" => [.PreviousHistory],
+        "next-history" => [.NextHistory],
+        "up-selected" | "prev-selected" => [.UpSelected],
+        "down-selected" | "next-selected" => [.DownSelected],
+        "show-preview" => [.ShowPreview(pane)],
+        "hide-preview" => [.HidePreview(pane)],
+        "toggle-preview" => [.TogglePreview(pane)],
+        "toggle-preview-wrap" => [.TogglePreviewWrap(pane)],
+        "toggle-preview-wrap-word" => [.TogglePreviewWrapWord(pane)],
+        "toggle-sort" => [.ToggleSort],
+        "offset-up" => [.OffsetUp],
+        "offset-down" => [.OffsetDown],
+        "offset-middle" => [.OffsetMiddle],
+        "preview-top" => [.PreviewTop(pane)],
+        "preview-bottom" => [.PreviewBottom(pane)],
+        "preview-up" => [.PreviewUp(pane)],
+        "preview-down" => [.PreviewDown(pane)],
+        "preview-page-up" => [.PreviewPageUp(pane)],
+        "preview-page-down" => [.PreviewPageDown(pane)],
+        "preview-half-page-up" => [.PreviewHalfPageUp(pane)],
+        "preview-half-page-down" => [.PreviewHalfPageDown(pane)],
+        "enable-search" => [.EnableSearch],
+        "disable-search" => [.DisableSearch],
+        "wait" => [.Wait],
+        "bell" => [.Bell],
+        "exclude" => [.Exclude],
+        "exclude-multi" => [.ExcludeMulti],
+        "restore-excluded" => [.RestoreExcluded],
+        "bg-cancel" => [.BgCancel],
+        "change-multi" => [.ChangeMulti(UNLIMITED)],
+        _ => return .None,
+    })
+}
+
+priv fn field_named(name: str, pane: Pane) -> Option<Field> {
+    if name == "preview-label" { return .Some(.PreviewLabel(pane)) }
+    for (known, field) in FIELDS { if known == name { return .Some(field) } }
+    .None
+}
+
+/// An action whose argument is a text, a command or the like. Arguments fzf only finds wrong when
+/// the action runs, and then ignores, give `Ignore`.
+priv fn action_with(name: str, argument: str, pane: Pane, fresh: Border) -> Option<Action> fails { Usage } {
+    let text = argument.clone()
+    if name.starts_with("change-") && field_named(name[7..], pane) is .Some(field) && field != .Search { return .Some(.ChangeField { field, value: text }) }
+    if name.starts_with("transform-") && field_named(name[10..], pane) is .Some(field) {
+        return .Some(.TransformField { field, command: text, background: false })
+    }
+    if name.starts_with("bg-transform-") && field_named(name[13..], pane) is .Some(field) {
+        return .Some(.TransformField { field, command: text, background: true })
+    }
+    .Some(match name {
+        "become" => .Become(text),
+        "execute" | "execute-multi" => .Execute(text),
+        "execute-silent" => .ExecuteSilent(text),
+        "reload" => .Reload { command: text, sync: false },
+        "reload-sync" => .Reload { command: text, sync: true },
+        "transform" => .Transform { command: text, background: false },
+        "bg-transform" => .Transform { command: text, background: true },
+        "preview" => .Preview { pane, command: text },
+        "change-preview" => .ChangePreview { pane, command: text },
+        "change-preview-window" => {
+            let layouts = text.split("|")
+            let window = PreviewWindow {}
+            for layout in layouts { window = window.with(layout, pane, fresh)? }
+            .ChangePreviewWindow { pane, layouts }
+        },
+        "search" => .ChangeField { field: .Search, value: text },
+        "print" => .Print(text),
+        "put" => .Put(text),
+        "pos" => if bff.fields.parse_int(text) is .Some(n) { .Position(n) } else { .Ignore },
+        "change-multi" => {
+            if text.is_empty() { return .Some(.ChangeMulti(UNLIMITED)) }
+            if bff.fields.parse_int(text) is .Some(n) && n >= 0 { .ChangeMulti(n.to_u64()) } else { .Ignore }
+        },
+        "unbind" => .Unbind(targets(name, text)?),
+        "rebind" => .Rebind(targets(name, text)?),
+        "toggle-bind" => .ToggleBind(targets(name, text)?),
+        "trigger" => if (try targets(name, text)) is .Ok(triggers) { .Trigger(triggers) } else { .Ignore },
+        _ => return .None,
+    })
+}
+
+priv fn targets(name: str, text: str) -> Vec<Trigger> fails { Usage } {
+    [e.trigger for e in parse_triggers(text, "$name target required")?]
+}
+
+/// The leading letters, `2` and `-` of an action.
+priv fn name_end(text: str) -> u64 {
+    std.text.skip_bytes(text, 0, { b => std.text.is_ascii_alpha(b) || b == '2' || b == '-' })
+}
+
+/// One action, or two for `toggle-up` and `toggle-down`.
+priv fn parse_action(spec: str, trigger: Option<Trigger>, fresh: Border) -> Vec<Action> fails { Usage } {
+    let end = name_end(spec)
+    let written = std.text.ascii_lower_str(spec[..end].clone())
+    let pane: Pane = if written.contains("preview2") { .Second } else { .First }
+    let name = if pane == .Second { written.replace("preview2", "preview") } else { written }
+    let rest = spec[end..].clone()
+    if plain_actions("$name${std.text.ascii_lower_str(rest)}", pane) is .Some(actions) { return actions }
+    if name == "put" && rest.is_empty() {
+        if trigger is .Some(key) && key.is_printable() { return [.PutKey] }
+        fail bad("unable to put non-printable character")
+    }
+    if !rest.is_empty() && mask_arguments(":$spec") != ":$spec" {
+        let argument = rest[1..if rest.starts_with(":") { rest.len() } else { rest.len() - 1 }].clone()
+        if action_with(name, argument, pane, fresh)? is .Some(action) { return [action] }
+    }
+    fail Usage { message: "unknown action: $spec" }
+}
+
+/// Actions joined with `+`. A `+` in front adds them to `before` instead of replacing it.
+priv fn parse_chain(masked: str, original: str, move before: Vec<Action>, trigger: Option<Trigger>, fresh: Border) -> Vec<Action> fails { Usage } {
+    let out: Vec<Action> = []
+    let at: u64 = 0
+    let is_first = true
+    for part in masked.split("+") {
+        let spec = original[at..at + part.len()]
+        at += part.len() + 1
+        if is_first && spec.is_empty() {
+            out = std.mem.take(mut before)
+        } else {
+            for action in move parse_action(spec, trigger, fresh)? { out.push(action) }
+        }
+        is_first = false
+    }
+    out
+}
+
+/// The actions of a `transform` output. `fresh` is `Options.default_border`.
+pub fn parse_actions(text: str, fresh: Border) -> Vec<Action> fails { Usage } {
+    let masked = mask_arguments(":$text")
+    parse_chain(masked[1..], text, [], .None, fresh)?
+}
+
+priv fn position_of(binds: Vec<Bind>, trigger: Trigger) -> Option<u64> { binds.find_index { b => b.trigger == trigger } }
+
+/// Replaces what the trigger did.
+priv fn set_bind(mut binds: Vec<Bind>, trigger: Trigger, move actions: Vec<Action>) {
+    if position_of(binds, trigger) is .Some(i) { binds[i].actions = actions } else { binds.push(Bind { trigger, actions }) }
+}
+
+/// Adds the bindings of `--bind=TEXT`: `key:action+action,key,key:action`.
+priv fn parse_binds(mut binds: Vec<Bind>, text: str, fresh: Border) fails { Usage } {
+    let at: u64 = 0
+    let names: Vec<str> = []
+    for pair in mask_arguments(text).split(",") {
+        let original = text[at..at + pair.len()]
+        at += pair.len() + 1
+        let colon = pair.find(":") ?? pair.len()
+        if colon == 0 || pair.is_empty() { fail bad("key name required") }
+        names.push(pair[..colon].clone())
+        if colon == pair.len() { continue }
+        for name in names {
+            let trigger = parse_trigger(name)?
+            let before: Vec<Action> = if position_of(binds, trigger) is .Some(i) { binds[i].actions.clone() } else { [] }
+            set_bind(mut binds, trigger, parse_chain(pair[colon + 1..], original[colon + 1..], before, .Some(trigger), fresh)?)
+        }
+        names.clear()
+    }
+    if !names.is_empty() { fail Usage { message: "bind action not specified: ${std.text.join(names, ", ")}" } }
+}
+
+/// What keys do unless bound otherwise.
+priv fn default_binds() -> Vec<Bind> {
+    let binds: Vec<Bind> = []
+    let ctrl: [(u8, Action); 17] = [
+        ('a', .BeginningOfLine), ('b', .BackwardChar), ('c', .Abort), ('g', .Abort), ('q', .Abort),
+        ('d', .DeleteCharEof), ('e', .EndOfLine), ('f', .ForwardChar), ('j', .Down), ('k', .Up),
+        ('l', .ClearScreen), ('n', .DownMatch), ('p', .UpMatch), ('u', .UnixLineDiscard),
+        ('w', .UnixWordRubout), ('y', .Yank), ('z', .Suspend),
+    ]
+    for (c, action) in ctrl { set_bind(mut binds, .Key(.Ctrl(c)), [action.clone()]) }
+    let alt: [(u32, Action); 5] = [
+        ('/', .ToggleWrapWord), ('z', .ToggleZoom), ('b', .BackwardWord), ('f', .ForwardWord), ('d', .KillWord),
+    ]
+    for (c, action) in alt { set_bind(mut binds, .Key(.Alt(c)), [action.clone()]) }
+    let keys: [(Key, Action); 18] = [
+        (.Esc, .Abort), (.Enter, .Accept), (.Backspace, .BackwardDeleteChar), (.CtrlBackspace, .BackwardDeleteChar),
+        (.AltBackspace, .BackwardKillWord), (.CtrlSlash, .ToggleWrapWord), (.LeftClick, .Click), (.RightClick, .Toggle),
+        (.ShiftLeftClick, .Toggle), (.ShiftRightClick, .Toggle), (.ScrollUp, .Up), (.ScrollDown, .Down),
+        (.PreviewScrollUp, .PreviewUp(.First)), (.PreviewScrollDown, .PreviewDown(.First)),
+        (.Preview2ScrollUp, .PreviewUp(.Second)), (.Preview2ScrollDown, .PreviewDown(.Second)),
+        (motion(.PageUp), .PageUp), (motion(.PageDown), .PageDown),
+    ]
+    for (key, action) in keys { set_bind(mut binds, .Key(key), [action.clone()]) }
+    let motions: [(Motion, Action, Action, Action); 4] = [
+        (.Up, .Up, .PreviewUp(.First), .UpMatch), (.Down, .Down, .PreviewDown(.First), .DownMatch),
+        (.Left, .BackwardChar, .BackwardWord, .BackwardWord), (.Right, .ForwardChar, .ForwardWord, .ForwardWord),
+    ]
+    for (motion, plain, shift, alt) in motions {
+        set_bind(mut binds, .Key(.Motion { motion, ctrl: false, alt: false, shift: false }), [plain.clone()])
+        set_bind(mut binds, .Key(.Motion { motion, ctrl: false, alt: false, shift: true }), [shift.clone()])
+        set_bind(mut binds, .Key(.Motion { motion, ctrl: false, alt: true, shift: false }), [alt.clone()])
+    }
+    set_bind(mut binds, .Key(motion(.Home)), [.BeginningOfLine])
+    set_bind(mut binds, .Key(motion(.End)), [.EndOfLine])
+    set_bind(mut binds, .Key(motion(.Delete)), [.DeleteChar])
+    set_bind(mut binds, .Key(.Tab), [.Toggle, .Down])
+    set_bind(mut binds, .Key(.ShiftTab), [.Toggle, .Up])
+    set_bind(mut binds, .Key(.ShiftScrollUp), [.Toggle, .Up])
+    set_bind(mut binds, .Key(.ShiftScrollDown), [.Toggle, .Down])
+    binds
+}
+
+priv fn motion(motion: Motion) -> Key { .Motion { motion, ctrl: false, alt: false, shift: false } }
+
+/// Actions that show, hide or change the preview window run before the others up to the next
+/// `wait`, so that a preview command starts in the right window.
+priv fn preview_layout_first(move actions: Vec<Action>) -> Vec<Action> {
+    let out: Vec<Action> = []
+    let front: u64 = 0
+    for action in move actions {
+        if action is .TogglePreview(_) | .ShowPreview(_) | .HidePreview(_) | .ChangePreviewWindow { .. } {
+            out.insert(front, action) ?? {}
+            front += 1
+        } else {
+            let is_wait = action is .Wait
+            out.push(action)
+            if is_wait { front = out.len() }
+        }
+    }
+    out
+}
+
+/// The user's bindings on top of the default ones.
+priv fn complete_binds(move given: Vec<Bind>, has_history: bool) -> Vec<Bind> {
+    let binds = default_binds()
+    if has_history {
+        set_bind(mut binds, .Key(.Ctrl('p')), [.PreviousHistory])
+        set_bind(mut binds, .Key(.Ctrl('n')), [.NextHistory])
+    }
+    for bind in move given { set_bind(mut binds, bind.trigger, preview_layout_first(bind.actions)) }
+    if position_of(binds, .Key(.DoubleClick)) is .None && position_of(binds, .Key(.Enter)) is .Some(enter) {
+        binds.push(Bind { trigger: .Key(.DoubleClick), actions: binds[enter].actions.clone() })
+    }
+    binds
+}

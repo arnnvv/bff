@@ -1,0 +1,23 @@
+/// test/walker.py compares the paths with fzf's.
+namespace bff.walk
+
+test "a walk ends when its reader leaves" {
+    provide { Pipes, std.os.Libc, std.sys.Threads.Live } {
+        let o = bff.cli.parse([])?
+        o.walker_roots = ["/usr", "/System/Library"]
+        let walker = open(o)?
+        let fd = std.os.from_raw(walker.fd)
+        let start = std.bytes.Bytes.new()
+        let got = (try start.read_from_fd(fd, 100)).ok() ?? 0
+        std.os.close_quiet(move fd)
+        walker.close()
+        assert got > 0
+    }
+}
+
+test "what --walker-skip matches" {
+    let skip = Skip.new(["name", "a/b", "/end"])
+    for (path, name, expected) in [("x/name", "name", true), ("a/b", "b", true), ("x/a/b", "b", true), ("xa/b", "b", false), ("x/end", "end", true), ("end", "end", false)] {
+        assert skip.has(path, name) == expected
+    }
+}

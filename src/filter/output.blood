@@ -1,0 +1,76 @@
+/// Writing the matching lines in order.
+namespace bff.filter
+
+/// About how much text one thread puts together at a time.
+priv const PIECE: u64 = 1 << 20
+
+/// Where the lines of each chunk start: which thread has them, in which segment, and from where.
+priv fn places_of(found: [Found], chunks: u64) -> Vec<(u64, u64, u64)> {
+    let places = Vec.filled(chunks, (0u64, 0u64, 0u64))
+    for f in 0..found.len() { for b in found[f].blocks { places[b.number] = (f, b.segment, b.from) } }
+    places
+}
+
+/// Splits all entries into ranges of about the same length: for each cut, where it is in each sorted list.
+priv fn cut_lists(found: [Found], pieces: u64) -> Vec<Vec<u64>> {
+    let samples: Vec<Entry> = []
+    let total: u64 = 0
+    for f in found { total += f.entries.len() }
+    let step = std.num.max(total / (pieces * 32), 1)
+    for f in found {
+        let i = step / 2
+        while i < f.entries.len() {
+            samples.push(f.entries[i])
+            i += step
+        }
+    }
+    samples.sort_unstable()
+    let cuts: Vec<Vec<u64>> = [[0 for _ in found]]
+    for n in 1..pieces {
+        let at = samples.len() * n / pieces
+        if at >= samples.len() { break }
+        let limit = samples[at]
+        cuts.push([f.entries.view_of().partition_point({ x => x < limit }) for f in found])
+    }
+    cuts.push([f.entries.len() for f in found])
+    cuts
+}
+
+/// The text of the entries between two cuts.
+priv fn gather(found: [Found], places: [(u64, u64, u64)], from: [u64], to: [u64], tac: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(PIECE + PIECE / 4)
+    let at = from.to_vec()
+    loop {
+        let best = Entry { key: 0, place: 0 }
+        let list = found.len()
+        for f in 0..found.len() {
+            if at[f] < to[f] && (list == found.len() || found[f].entries[at[f]] < best) {
+                best = found[f].entries[at[f]]
+                list = f
+            }
+        }
+        if list == found.len() { return out }
+        at[list] += 1
+        let place = if tac { std.u64.MAX - best.place } else { best.place }
+        let (f, segment, start) = places[place >> 32]
+        let text = found[f].segments[segment].view_of()
+        let line = start + (place & 0xffff_ffff) + 4
+        out.push_bytes(text[line..line + std.bytes.load_u32_le(text, line - 4).to_u64()])
+    }
+}
+
+/// Writes everything, best first. A reader that has seen enough is no error.
+pub fn write_sorted(found: [Found], chunks: u64, tac: bool, threads: u64) needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes: u64 = 0
+    for f in found { for s in f.segments { bytes += s.len() } }
+    let places = places_of(found, chunks)
+    let cuts = cut_lists(found, bytes / PIECE + 1)
+    let next: u64 = 1
+    while next < cuts.len() {
+        let batch: Vec<u64> = [i for i in next..std.num.min(next + threads, cuts.len())]
+        let texts: Vec<Vec<u8>> = if batch.len() == 1 { [gather(found, places, cuts[next - 1], cuts[next], tac)] }
+            else { std.tasks.par_map_dynamic<u64, Vec<u8>>(batch, 1, { i => gather(found, places, cuts[i - 1], cuts[i], tac) }) }
+        for text in texts { if !std.sys.Stdio.write_out_or_broken_pipe(text)? { return } }
+        next += batch.len()
+    }
+}

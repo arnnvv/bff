@@ -1,0 +1,34 @@
+namespace bff.text
+
+test "every invalid byte is one replacement" {
+    assert decode(b"a\xff\xe2\x82b") == ['a', 0xFFFD, 0xFFFD, 0xFFFD, 'b']
+    // An encoded surrogate and an overlong slash.
+    assert decode(b"\xed\xa0\x80\xc0\xaf") == [0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD]
+    assert encode(decode("aé漢😀")) == "aé漢😀"
+}
+
+test "classes and lower case" {
+    assert [class_of(c) for c in decode("aAéÉ5٣漢ǅ_\u{a0}")]
+        == [.Lower, .Upper, .Lower, .Upper, .Number, .Number, .Letter, .Letter, .NonWord, .White]
+    assert encode(lower_all(decode("AZÉİΣǅⅧ[_1漢"))) == "azéiσǆⅷ[_1漢"
+    assert encode(strip_accents(decode("Éệøａ漢"))) == "Eeoa漢"
+}
+
+priv fn check_forms(composed: str, decomposed: str) {
+    for text in [composed.clone(), decomposed.clone()] {
+        assert encode(nfc(decode(text))) == composed
+        assert encode(nfd(decode(text))) == decomposed
+    }
+}
+
+test "normalization forms" {
+    check_forms("é", "e\u{301}")
+    check_forms("ệ", "e\u{323}\u{302}")
+    check_forms("가각", "\u{1100}\u{1161}\u{1100}\u{1161}\u{11a8}")
+    // Marks of different classes sort; the dot below comes first.
+    assert nfd(['q', 0x307, 0x323]) == ['q', 0x323, 0x307]
+    // A mark of the same class in between blocks composition.
+    assert nfc(['a', 0x305, 0x301]) == ['a', 0x305, 0x301]
+    assert nfc([0x212B]) == [0xC5]
+    assert nfc([]) == []
+}

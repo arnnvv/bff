@@ -1,0 +1,78 @@
+/// The reference scorer: fzf's matching and ranking, written to be read and checked, not to be fast.
+/// Every faster path must return exactly what this returns.
+namespace bff.match
+
+pub const MATCH: i64 = 16
+pub const GAP_START: i64 = -3
+pub const GAP_EXTENSION: i64 = -1
+pub const BOUNDARY: i64 = 8
+pub const NON_WORD: i64 = 8
+/// `fooBar`, `foo1`: less than a boundary, because no separator had to be skipped.
+pub const CAMEL: i64 = 7
+/// The least a character gets for directly following another match.
+pub const CONSECUTIVE: i64 = 4
+/// The first character of the needle counts its bonus this many times.
+pub const FIRST_FACTOR: i64 = 2
+
+@derive(Copy, Eq)
+pub enum SchemeName { Default, Path, History }
+
+/// How much the character before a match is worth, by kind of input.
+pub struct Scheme {
+    /// The bonus after white space, and of white space itself.
+    pub white: i64
+    /// The bonus after a delimiter.
+    pub delimiter: i64
+    priv delimiters: str
+    /// What to assume before the first character.
+    pub start: bff.text.Class
+}
+
+pub fn Scheme.of(name: SchemeName) -> Scheme {
+    match name {
+        .Default => Scheme { white: 10, delimiter: 9, delimiters: "/,:;|", start: .White },
+        .Path => Scheme { white: 8, delimiter: 9, delimiters: "/", start: .Delimiter },
+        .History => Scheme { white: 8, delimiter: 8, delimiters: "/,:;|", start: .White },
+    }
+}
+
+pub fn Scheme.class_of(s: Scheme, c: u32) -> bff.text.Class {
+    if s.delimiters.contains(std.text.from_scalar(c)) { .Delimiter } else { bff.text.class_of(c) }
+}
+
+pub fn Scheme.bonus(s: Scheme, previous: bff.text.Class, class: bff.text.Class) -> i64 {
+    if class != .White {
+        if previous == .White { return s.white }
+        if previous == .Delimiter { return s.delimiter }
+        if previous == .NonWord { return BOUNDARY }
+    }
+    if previous == .Lower && class == .Upper { return CAMEL }
+    if previous != .Number && class == .Number { return CAMEL }
+    match class {
+        .NonWord | .Delimiter => NON_WORD,
+        .White => s.white,
+        _ => 0,
+    }
+}
+
+/// A line, or one field of it, with what the scheme says about each character.
+pub struct Line {
+    pub text: Vec<u32>
+    pub classes: Vec<bff.text.Class>
+    /// In one byte each, for lines of many megabytes.
+    priv bonuses: Vec<u8>
+    pub white: i64
+}
+
+pub fn Line.bonus(line: Line, at: u64) -> i64 { line.bonuses[at].to_i64() }
+
+pub fn Line.new(move text: Vec<u32>, scheme: Scheme) -> Line {
+    let classes = [scheme.class_of(c) for c in text]
+    let bonuses: Vec<u8> = Vec.with_capacity(text.len())
+    let previous = scheme.start
+    for class in classes {
+        bonuses.push(scheme.bonus(previous, class).to_u8())
+        previous = class
+    }
+    Line { text, classes, bonuses, white: scheme.white }
+}

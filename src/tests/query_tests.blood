@@ -1,0 +1,71 @@
+/// The parsing tables of fzf's src/pattern_test.go, and the corners of the syntax.
+namespace bff.query
+
+/// The query as `group & group`, with `kind:text` terms joined by `|`.
+priv fn outline(text: str, options: Options) -> str {
+    let groups: Vec<str> = []
+    for group in parse(text, options).groups {
+        let terms: Vec<str> = []
+        for term in group {
+            let mark = if term.inverse { "!" } else { "" }
+            terms.push("$mark${term.kind}:${bff.text.encode(term.needle.text)}")
+        }
+        groups.push(std.text.join(terms, "|"))
+    }
+    std.text.join(groups, " & ").replace("Kind.", "")
+}
+
+test "kinds of terms" {
+    assert outline("aaa 'bbb ^ccc ddd$$ !eee !'fff !^ggg !hhh$$", .{})
+        == "Fuzzy:aaa & Exact:bbb & Prefix:ccc & Suffix:ddd & !Exact:eee & !Fuzzy:fff & !Prefix:ggg & !Suffix:hhh"
+    assert outline("aaa 'bbb ^ccc ddd$$ !eee !'fff !^ggg !hhh$$", .{ exact: true })
+        == "Exact:aaa & Fuzzy:bbb & Prefix:ccc & Suffix:ddd & !Exact:eee & !Fuzzy:fff & !Prefix:ggg & !Suffix:hhh"
+    assert outline("'foo' ^bar$$", .{}) == "Boundary:foo & Equal:bar"
+}
+
+test "groups" {
+    assert outline("a !hhh$$ | ^iii$$ ^xxx | 'yyy | zzz$$ | !ZZZ |", .{})
+        == "Fuzzy:a & !Suffix:hhh|Equal:iii & Prefix:xxx|Exact:yyy|Suffix:zzz|!Exact:ZZZ"
+    assert outline("| a", .{}) == "Fuzzy:| & Fuzzy:a"
+    assert outline("a | | b", .{}) == "Fuzzy:a|Fuzzy:| & Fuzzy:b"
+}
+
+test "terms with nothing left" {
+    assert outline("' ^ !' !^ ^$$", .{}) == ""
+    assert outline("''", .{}) == "Exact:'"
+    assert outline("$$", .{}) == "Fuzzy:$$"
+    assert outline("!$$", .{}) == "!Exact:$$"
+}
+
+test "spaces" {
+    assert outline("  a\\ b  c ", .{}) == "Fuzzy:a b & Fuzzy:c"
+    assert outline("a\\ ", .{}) == "Fuzzy:a "
+    assert outline("a\tb", .{}) == "Fuzzy:a b"
+    assert outline(" a b ", .{ extended: false }) == "Fuzzy: a b "
+}
+
+test "each term has its own case and accents" {
+    let query = parse("foo Bar é", .{})
+    assert query.groups[0][0].needle.fold_case && query.groups[0][0].needle.strip_accents
+    assert !query.groups[1][0].needle.fold_case
+    assert !query.groups[2][0].needle.strip_accents
+    assert outline("FOO", .{ case: .Ignore }) == "Fuzzy:foo"
+    assert !parse("foo", .{ case: .Respect }).groups[0][0].needle.fold_case
+    assert !parse("foo", .{ normalize: false }).groups[0][0].needle.strip_accents
+}
+
+test "only inverse terms have no ranking" {
+    assert !parse("!a !b", .{}).ranked
+    assert parse("!a | b", .{}).ranked
+}
+
+test "both spellings of an accent" {
+    let composed = parse("é", .{}).groups[0][0]
+    let separate = parse("e\u{301}", .{}).groups[0][0]
+    assert composed.needle.text == [0xE9]
+    assert separate.needle.text == [0xE9]
+    assert separate.decomposed is .Some(nfd) && nfd.text == ['e', 0x301]
+    assert parse("é", .{ normalize: false }).groups[0][0].decomposed is .None
+    // The ångström sign is in neither form.
+    assert parse("\u{212b}", .{}).groups[0][0].decomposed is .None
+}

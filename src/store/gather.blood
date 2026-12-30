@@ -1,0 +1,62 @@
+/// Cutting input into chunks.
+namespace bff.store
+
+/// The records read since the last cut. Append what is read to `text`.
+pub struct Gather {
+    pub text: Vec<u8>
+    priv separator: u8
+    priv first: u64
+    /// Where the last whole record ends in the first `searched` bytes, or 0. A record can take many reads, so
+    /// no byte is searched twice.
+    priv end: u64
+    priv searched: u64
+    /// `end` when `peek` was last called.
+    priv peeked: u64
+}
+
+pub fn Gather.new(separator: u8) -> Gather { Gather { text: open_text(separator), separator, first: 0, end: 0, searched: 1, peeked: 0 } }
+
+priv fn open_text(separator: u8) -> Vec<u8> {
+    let text = Vec.with_capacity<u8>(CHUNK + PAD + 2)
+    text.push(separator)
+    text
+}
+
+pub fn Gather.is_full(g: Gather) -> bool { g.text.len() >= CHUNK }
+
+/// How much to read next, at most.
+pub fn Gather.room(g: Gather) -> u64 { if g.is_full() { g.text.len() } else { CHUNK + 1 - g.text.len() } }
+
+/// Finds the last whole record that has been read.
+priv fn Gather.find_end(mut g: Gather) {
+    if std.bytes.rfind_byte(g.text.view_of()[g.searched..], g.separator) is .Some(at) { g.end = g.searched + at }
+    g.searched = g.text.len()
+}
+
+/// Takes out the whole records.
+pub fn Gather.cut(mut g: Gather) -> Option<Chunk> {
+    g.find_end()
+    if g.end == 0 { return .None }
+    let end = g.end
+    let next = open_text(g.separator)
+    next.push_bytes(g.text.view_of()[end + 1..])
+    g.end = 0
+    g.peeked = 0
+    g.searched = next.len()
+    let full = std.mem.replace(mut g.text, move next)
+    full.truncate(end + 1)
+    let chunk = Chunk.new(move full, g.first, g.separator)
+    g.first += chunk.lines
+    .Some(chunk)
+}
+
+/// A copy of the whole records, if there are more than last time.
+pub fn Gather.peek(mut g: Gather) -> Option<Chunk> {
+    g.find_end()
+    if g.end == g.peeked { return .None }
+    g.peeked = g.end
+    .Some(Chunk.new(g.text.view_of()[..g.end + 1].to_vec(), g.first, g.separator))
+}
+
+/// Ends the last record, which may lack its separator.
+pub fn Gather.end_input(mut g: Gather) { if g.text[g.text.len() - 1] != g.separator { g.text.push(g.separator) } }

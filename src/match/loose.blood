@@ -1,0 +1,138 @@
+/// A first look at text beyond ASCII, as it was read. Rewriting it (see `lane.blood`) takes longer than searching
+/// it, so lines that can't match are left out before.
+namespace bff.match
+
+/// Bytes that stand for a character of the needle: the last one of each of its forms.
+priv const FORMS: u64 = 4
+
+pub struct Loose {
+    /// By distinct character of the pattern; zeros for those in ASCII.
+    priv last: Vec<[u8; 4]>
+    /// Whether letters beyond ASCII can match one in ASCII.
+    priv folds: bool
+}
+
+/// `None` if there is no such look for this pattern.
+fn Loose.of(p: Pattern, lane: Lane, special: [u32]) -> Option<Loose> {
+    let last: Vec<[u8; 4]> = []
+    for d in 0..p.distinct {
+        let bytes: [u8; 4] = [0u8; 4]
+        if p.bytes[d] >= SPECIAL {
+            let c = special[(p.bytes[d] - SPECIAL).to_u64()]
+            // Also stands for every byte that isn't text.
+            if c == 0xfffd { return .None }
+            let forms = if lane.fold_case { bff.text.uppers_of(c) } else { [] }
+            forms.push(c)
+            if forms.len() > FORMS { return .None }
+            for i in 0..FORMS {
+                let form = std.bytes.of_str(bff.text.encode([forms[std.num.min(i, forms.len() - 1)]]))
+                bytes[i] = form[form.len() - 1]
+            }
+        }
+        last.push(bytes)
+    }
+    .Some(Loose { last, folds: lane.fold_case || lane.strip_accents })
+}
+
+/// The first bytes of all characters beyond ASCII that some folding turns into one in ASCII.
+/// `after` is the byte after each. EA also starts much of Korean, but from EA B0 on.
+@inline(always)
+fn folds_to_ascii(v: simd<u8, 64>, after: simd<u8, 64>) -> u64 {
+    (std.simd.u8x64.in_range(v, 0xc3, 0xca) | (v == 0xcdu8) | std.simd.u8x64.in_range(v, 0xe1, 0xe2) | ((v == 0xeau8) & (after < 0xb0u8)) | (v == 0xefu8)).bitmask()
+}
+
+/// Lines that may contain the rows in order, and all that do. Fills `ends` and `hits`.
+@overflow(wrap)
+fn Loose.scan(l: Loose, p: Pattern, mut m: Masks, text: [u8], at: u64, end: u64, separator: u8) -> u64 {
+    let words = (end - at + 63) >> 6
+    let ends = m.ends.slice_mut(0, SEGMENT_WORDS)
+    let hits = m.hits.slice_mut(0, SEGMENT_WORDS)
+    if words > SEGMENT_WORDS || at + words * 64 + 1 > text.len() { return 0 }
+    let distinct = std.num.min(p.distinct, 32)
+    let found: [u64; 32] = [0u64; 32]
+    let carry = Carry { add: [false; 32], shift: [0u64; 32] }
+    let count: u64 = 0
+    for w in 0..words {
+        let v = std.simd.u8x64.load(text, at + w * 64)
+        let valid = valid_bits(end - at - w * 64)
+        let n = (v == separator).bitmask() & valid
+        let low = v | 32u8
+        let other = if l.folds { folds_to_ascii(v, std.simd.u8x64.load(text, at + w * 64 + 1)) & valid } else { 0 }
+        for d in 0..distinct {
+            let b = p.bytes[d]
+            if b >= SPECIAL {
+                let forms = l.last[d]
+                found[d] = ((v == forms[0]) | (v == forms[1]) | (v == forms[2]) | (v == forms[3])).bitmask() & valid
+                continue
+            }
+            let here = if d < p.letters { (low == b).bitmask() } else { (v == b).bitmask() } & valid
+            found[d] = here | other
+        }
+        let hit = subsequence(p, found, n ^ std.u64.MAX, mut carry) & n
+        ends[w] = n
+        hits[w] = hit
+        count += hit.popcount()
+    }
+    count
+}
+
+/// Notes in `s.candidates` which lines can match. False if there are too many to leave any out.
+priv fn Plan.look(plan: Plan, l: Loose, mut s: Scratch, text: [u8], lines: Lines) -> bool {
+    let p: view Pattern = plan.groups[0][0].patterns[0]
+    s.candidates.start(lines.count / 4 * 3)
+    let at = lines.from
+    let index: u64 = 0
+    while at < lines.to {
+        let end = segment_end(text, at, lines.to, plan.separator)
+        if end == at {
+            let to = std.bytes.find_byte(text, at, lines.to, plan.separator)
+            s.candidates.push(index, at << 32 | to)
+            index += 1
+            at = to + 1
+        } else {
+            let words = (end - at + 63) >> 6
+            let count = l.scan(p, mut s.masks, text, at, end, plan.separator)
+            s.candidates.take(s.masks.ends, s.masks.hits, words, index, count, at)
+            index += bits_in(s.masks.ends, words)
+            at = end
+        }
+        if !s.candidates.is_on { return false }
+    }
+    true
+}
+
+/// `Plan.scan` for text beyond ASCII where few lines can match. None if there are too many, or one that needs the
+/// reference; then nothing was added.
+fn Plan.scan_loosely(plan: Plan, l: Loose, mut s: Scratch, text: [u8], lines: Lines, mut tally: Tally) -> bool {
+    if !plan.look(l, mut s, text, lines) { return false }
+    let count = s.candidates.lines.len()
+    if count == 0 { return true }
+    let out: Vec<u8> = std.mem.take(mut s.lanes[0])
+    out.clear()
+    out.push(plan.separator)
+    let fine = true
+    for i in 0..count {
+        let place = s.candidates.places[i]
+        if !s.memos[0].rewrite(plan, plan.lanes[0], text[place >> 32..(place & 0xffff_ffff) + 1], mut out) {
+            fine = false
+            break
+        }
+    }
+    let to = out.len()
+    out.resize_u8(to + 64, 0)
+    s.lanes[0] = move out
+    if !fine { return false }
+    // The lines have other numbers there, but in the same order.
+    let found = Tally.new(tally.top.limit)
+    plan.scan_text(mut s, text, false, Lines { from: 1, to, first: 0, count, ..lines }, mut found)
+    tally.matched += found.matched
+    for hit in found.top.hits { tally.top.push(Hit { key: hit.key, order: order_of(lines.first + s.candidates.lines[order_of(hit.order, lines.reversed)], lines.reversed) }) }
+    if s.kept.is_on {
+        for i in 0..s.kept.lines.len() {
+            let n = s.kept.lines[i]
+            s.kept.lines[i] = lines.first + s.candidates.lines[n]
+            s.kept.places.push(s.candidates.places[n])
+        }
+    }
+    true
+}

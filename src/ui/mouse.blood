@@ -1,0 +1,244 @@
+/// What clicks, dragging and the wheel do.
+namespace bff.ui
+
+/// What the button that is held down has grabbed.
+@derive(Copy, Eq, Show)
+priv enum Drag { None, Bar, Preview { row: i64 }, PreviewBar }
+
+pub struct Mouse {
+    priv down: Option<(i64, i64)>
+    priv drag: Drag
+    /// The last clicks, to recognise double ones.
+    priv clicks: Vec<(i64, i64)>
+    priv clicked_at: u64
+}
+
+pub fn Mouse.new() -> Mouse { Mouse { down: .None, drag: .None, clicks: [], clicked_at: 0 } }
+
+priv const DOUBLE_CLICK_NS: u64 = 500_000_000
+
+/// Whether this release ends a double click.
+priv fn Mouse.count(mut m: Mouse, pressed: bool, left: bool, at: (i64, i64), now: u64) -> bool {
+    if pressed {
+        if !left || now - m.clicked_at >= DOUBLE_CLICK_NS { m.clicks = [] }
+        if left { m.clicks.push(at) }
+        m.clicked_at = now
+        return false
+    }
+    let n = m.clicks.len()
+    let double = n > 1 && m.clicks[n - 1] == m.clicks[n - 2] && now - m.clicked_at < DOUBLE_CLICK_NS
+    if double { m.clicks = [] }
+    double
+}
+
+/// A mouse report in cells of the screen.
+@derive(Copy)
+pub struct Report { pub kind: u8, pub button: u8, pub row: i64, pub column: i64, pub mods: u8 }
+
+priv fn trigger(key: bff.cli.Key) -> Option<bff.cli.Trigger> { .Some(.Key(key)) }
+
+/// Applies what the mouse does by itself, and returns the key or event whose actions come next.
+pub fn State.click(mut s: State, mut session: bff.engine.Session, mut m: Mouse, r: Report, now: u64) -> Option<bff.cli.Trigger> {
+    let shift = r.mods != 0
+    if r.kind == terminal.MOUSE_SCROLL_UP || r.kind == terminal.MOUSE_SCROLL_DOWN {
+        return s.wheel(r, r.kind == terminal.MOUSE_SCROLL_UP, shift)
+    }
+    if !(r.kind == terminal.MOUSE_PRESS || r.kind == terminal.MOUSE_RELEASE || r.kind == terminal.MOUSE_DRAG) { return .None }
+    let at = (r.row, r.column)
+    let pressed = r.kind == terminal.MOUSE_PRESS
+    let down = r.kind != terminal.MOUSE_RELEASE
+    let double = if r.kind == terminal.MOUSE_DRAG { false } else { m.count(pressed, r.button == 0, at, now) }
+    let clicked = !down && m.down is .Some(from) && from == at
+    if pressed {
+        m.down = .Some(at)
+        m.drag = s.grab(r)
+    }
+    if !down { m.down = .None }
+    let drag = m.drag
+    if !down { m.drag = .None }
+    match drag {
+        .Preview { row } => {
+            if down && row != r.row {
+                s.preview.scroll_by(s.preview_page(), row - r.row, s.window().cycle)
+                m.drag = .Preview { row: r.row }
+            }
+            return .None
+        },
+        .PreviewBar => {
+            if down { s.drag_preview_bar(r.row) }
+            return .None
+        },
+        .Bar => {
+            if down { s.drag_bar(mut session, r.row) }
+            return .None
+        },
+        .None => {},
+    }
+    if clicked && s.click_section(r) is .Some(event) { return .Some(.Event(event)) }
+    if s.windows.input is .Some(area) && area.contains(r.row, r.column) {
+        if down && r.row - area.top == s.input_line_row(0) { s.place_cursor(r.column - area.left) }
+        return .None
+    }
+    if !s.windows.list.contains(r.row, r.column) { return .None }
+    s.click_list(mut session, r, down, double, shift)
+}
+
+priv fn State.wheel(s: State, r: Report, up: bool, shift: bool) -> Option<bff.cli.Trigger> {
+    if s.windows.list.contains(r.row, r.column) && s.count() > 0 {
+        return trigger(if shift { if up { .ShiftScrollUp } else { .ShiftScrollDown } } else if up { .ScrollUp } else { .ScrollDown })
+    }
+    if s.windows.preview is .Some(area) && area.contains(r.row, r.column) { return trigger(if up { .PreviewScrollUp } else { .PreviewScrollDown }) }
+    .None
+}
+
+priv fn State.grab(s: State, r: Report) -> Drag {
+    if s.windows.preview is .Some(area) {
+        if area.contains(r.row, r.column) { return .Preview { row: r.row } }
+        let wide = Area { width: area.width + 1, ..area }
+        if wide.contains(r.row, r.column) { return .PreviewBar }
+    }
+    let list = s.windows.list
+    let around = s.input_rows_in_list() + s.header_rows_in_list()
+    if list.contains(r.row, r.column) && r.column == list.left + list.width - 1 && s.list_line(r.row) >= around { return .Bar }
+    .None
+}
+
+/// The line of the list area, counted from the prompt, at a row of the screen.
+priv fn State.list_line(s: State, row: i64) -> i64 {
+    let list = s.windows.list
+    let inside = row - list.top
+    let around = s.input_rows_in_list() + s.header_rows_in_list()
+    match s.o.layout {
+        .Default => list.height - inside - 1,
+        .Reverse => inside,
+        .ReverseList => if inside < list.height - around { inside + around } else { list.height - inside - 1 },
+    }
+}
+
+priv fn State.drag_bar(mut s: State, mut session: bff.engine.Session, row: i64) {
+    let (start, length) = s.bar
+    if length == 0 { return }
+    let lines = s.list_rows().to_i64()
+    let line = s.list_line(row) - s.input_rows_in_list() - s.header_rows_in_list()
+    let new = std.num.clamp(line - length / 2, 0, std.num.max(lines - length, 0))
+    if new == start { return }
+    let per_line = s.average_height(mut session).to_i64()
+    let span = lines * per_line - length
+    let old = s.offset.to_i64()
+    let offset = (new * (s.count().to_i64() * per_line - lines) + span - 1) / std.num.max(span, 1)
+    s.offset = std.num.max(offset, 0).to_u64()
+    let _ = s.go_to(s.offset.to_i64() + s.cursor.to_i64() - old)
+}
+
+priv fn State.drag_preview_bar(mut s: State, row: i64) {
+    let .Some(area) = s.windows.preview else { return }
+    let scroll = s.preview_page().scroll(s.preview.content.lines)
+    let length = scroll.bar(s.preview.offset).1.to_i64()
+    let travel = scroll.rows.to_i64() - length
+    if length == 0 || travel <= 0 { return }
+    let start = std.num.clamp(row - area.top - scroll.header_rows.to_i64() - length / 2, 0, travel)
+    let span = (scroll.bottom - scroll.header).to_i64()
+    let offset = (start * span + travel - 1) / travel
+    s.preview.following = offset == span
+    s.preview.go_to(scroll, scroll.header + offset.to_u64())
+}
+
+/// Puts the text cursor where the prompt line was clicked.
+priv fn State.place_cursor(mut s: State, column: i64) {
+    let characters = std.num.clamp(column - s.prompt_width, 0, s.editor.text.len().to_i64()).to_u64()
+    s.editor.cursor = std.num.min(characters + s.scrolled, s.editor.text.len())
+}
+
+priv fn State.click_section(mut s: State, r: Report) -> Option<bff.cli.Event> {
+    let from_top = s.o.layout is .Reverse
+    if s.windows.footer is .Some(area) && area.contains(r.row, r.column) {
+        let column = r.column - area.left - s.indent(s.o.footer_border)
+        if column < 0 { return .None }
+        s.footer_click = .{ line: (r.row - area.top + 1).to_u64(), column: column.to_u64() + 1 }
+        return .Some(.ClickFooter)
+    }
+    if !s.header_shown { return .None }
+    let place: Option<(i64, i64)> = .None
+    if s.windows.header is .Some(area) && area.contains(r.row, r.column) {
+        let above = if !from_top && s.windows.header_lines is .Some(_) { s.header_lines.len().to_i64() } else { 0 }
+        place = .Some((r.row - area.top + above, r.column - area.left - s.indent(s.o.header_border)))
+    } else if s.windows.header_lines is .Some(area) && area.contains(r.row, r.column) {
+        let above = if from_top { s.header.len().to_i64() } else { 0 }
+        place = .Some((r.row - area.top + above, r.column - area.left - s.indent(s.windows.header_lines_border)))
+    } else if s.header_rows_in_list() > 0 && s.windows.list.contains(r.row, r.column) {
+        let rows = s.header_rows_in_list()
+        let line = s.list_line(r.row) - s.input_rows_in_list()
+        if line < 0 || line >= rows { return .None }
+        place = .Some((if from_top { line } else { rows - 1 - line }, r.column - s.windows.list.left - s.pointer_width() - s.marker_width()))
+    }
+    let (line, column) = place ?? return .None
+    if column < 0 { return .None }
+    s.header_click = .{ line: line.to_u64() + 1, column: column.to_u64() + 1 }
+    .Some(.ClickHeader)
+}
+
+priv fn State.click_list(mut s: State, mut session: bff.engine.Session, r: Report, down: bool, double: bool, shift: bool) -> Option<bff.cli.Trigger> {
+    let line = s.list_line(r.row)
+    let column = r.column - s.windows.list.left
+    if line == 0 && !s.o.no_input && s.windows.input is .None {
+        if down { s.place_cursor(column) }
+        return .None
+    }
+    let first = s.input_rows_in_list() + s.header_rows_in_list()
+    if line < first { return .None }
+    let position = s.position_at_line((line - first).to_u64())
+    let .Some(position) = position else { return .None }
+    if !down && !double { return .None }
+    let _ = s.go_to(position.to_i64())
+    if double { return trigger(.DoubleClick) }
+    let _ = s.settle(mut session)
+    trigger(if r.button == 0 { if shift { .ShiftLeftClick } else { .LeftClick } } else if shift { .ShiftRightClick } else { .RightClick })
+}
+
+priv fn State.position_at_line(s: State, line: u64) -> Option<u64> {
+    for row in s.shown { if line >= row.line && line < row.line + row.parts.len() + s.o.gap { return .Some(row.position) } }
+    .None
+}
+
+/// The word of a line at a column from 1, and its number.
+priv fn word_at(text: [u8], delimiter: bff.fields.Delimiter, column: u64, tabstop: u64) -> Option<(str, u64)> {
+    let fields = bff.fields.split(text, delimiter)
+    for i in 0..fields.len() {
+        let before = bff.text.encode(bff.text.decode(text).view_of()[0..fields[i].start])
+        let from = bff.ansi.width(std.bytes.of_str(before), 0, tabstop)
+        let word = bff.text.encode(fields[i].text).trim_end()
+        let width = bff.ansi.width(std.bytes.of_str(word), from, tabstop)
+        let blank = word.len() - word.trim_start().len()
+        if column > from + blank && column <= from + width { return .Some((word.clone(), i)) }
+    }
+    .None
+}
+
+/// The word of the header that was clicked last, and which field of the header it is.
+pub fn State.clicked_header(s: State) -> (Option<str>, Option<u64>) {
+    if s.header_click.line == 0 { return (.None, .None) }
+    let texts: Vec<Vec<u8>> = []
+    // From top to bottom, as they are drawn.
+    let lines: Vec<Vec<u8>> = [line.text.clone() for line in s.header_lines]
+    if s.o.layout is .Default { lines.reverse() }
+    let fixed: Vec<Vec<u8>> = [line.text.clone() for line in s.header]
+    if s.o.layout is .Reverse {
+        texts = fixed
+        for line in lines { texts.push(line.clone()) }
+    } else {
+        texts = lines
+        for line in fixed { texts.push(line.clone()) }
+    }
+    let at = s.header_click.line - 1
+    if at >= texts.len() { return (.None, .None) }
+    let before: u64 = 0
+    for i in 0..at { before += bff.fields.split(texts[i], s.o.delimiter).len() }
+    let .Some((word, index)) = word_at(texts[at], s.o.delimiter, s.header_click.column, s.o.tabstop) else { return (.None, .None) }
+    (.Some(word), .Some(before + index + 1))
+}
+
+pub fn State.clicked_footer(s: State) -> Option<str> {
+    if s.footer_click.line == 0 || s.footer_click.line > s.footer.len() { return .None }
+    let found = word_at(s.footer[s.footer_click.line - 1].text, .Blank, s.footer_click.column, s.o.tabstop)
+    if found is .Some((word, _)) { .Some(word.clone()) } else { .None }
+}

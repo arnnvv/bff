@@ -1,0 +1,20 @@
+/// Actions that bff does not have yet.
+namespace bff.ui
+
+priv fn unsupported(action: bff.cli.Action) -> Option<str> {
+    match action {
+        .Preview { pane: .Second, .. } | .ChangePreview { pane: .Second, .. } | .ChangePreviewWindow { pane: .Second, .. }
+            | .ShowPreview(.Second) | .HidePreview(.Second) | .TogglePreview(.Second) | .RefreshPreview(.Second)
+            | .TogglePreviewWrap(.Second) | .TogglePreviewWrapWord(.Second) | .PreviewTop(.Second) | .PreviewBottom(.Second)
+            | .PreviewUp(.Second) | .PreviewDown(.Second) | .PreviewPageUp(.Second) | .PreviewPageDown(.Second)
+            | .PreviewHalfPageUp(.Second) | .PreviewHalfPageDown(.Second)
+            | .ChangeField { field: .PreviewLabel(.Second), .. } | .TransformField { field: .PreviewLabel(.Second), .. } => .Some("preview2"),
+        _ => .None,
+    }
+}
+
+/// The name of the first of these that bff can't do.
+pub fn refused(actions: [bff.cli.Action]) -> Option<str> {
+    for action in actions { if unsupported(action) is .Some(name) { return .Some(name.clone()) } }
+    .None
+}

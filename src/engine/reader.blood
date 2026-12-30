@@ -1,0 +1,101 @@
+/// Reading an input into its store.
+namespace bff.engine
+
+/// The most time that records wait, once read, for more to arrive before they are shown.
+priv const TAIL_DELAY_MS: u64 = 4
+
+pub linear struct Source {
+    priv core: std.sync.Shared<Core>
+    priv store: std.sync.Shared<bff.store.Store>
+    priv fd: std.os.Fd
+    /// Whether to close `fd` at the end.
+    priv owned: bool
+    /// Whether to show nothing until all has been read.
+    priv hold: bool
+    /// Has something to read once nobody wants the input any more.
+    priv stopped: std.os.Fd
+}
+
+/// Chunks that may wait for a search thread to pack them.
+priv const MAX_UNPACKED: u64 = 64
+
+/// Seals the whole records read so far.
+priv fn seal(mut g: bff.store.Gather, store: bff.store.Store) { if move g.cut() is .Some(chunk) { store.seal(move chunk) } }
+
+@derive(Copy, Eq) priv enum Wait { Ready, Timeout, Stopped }
+
+/// Waits until there is something to read, or the end. Less than 0 milliseconds means for ever.
+priv fn Source.wait(s: Source, ms: i32) -> Wait needs { std.os.Libc } {
+    let fds = std.os.poll_batch(s.fd.borrow().raw_fd(), std.os.POLLIN)
+    fds.items[1] = std.os.PollFd.new(s.stopped.borrow(), std.os.POLLIN)
+    loop {
+        let n = try { std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), ms)? } catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 1i32 } }
+        return if fds.items[1].revents != 0 { .Stopped } else if n == 0 { .Timeout } else { .Ready }
+    }
+}
+
+/// Reads once; 0 at the end of the input or on an error, which fzf treats alike.
+pub fn read_some(fd: std.os.BorrowedFd, mut g: bff.store.Gather) -> u64 needs { std.os.Libc } {
+    loop {
+        let n = try { g.text.read_from_borrowed_fd_upto(fd, g.room())? } catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0u64 } }
+        return n
+    }
+}
+
+/// Waits for input, but shows the records read so far before it could take long.
+/// False if there is nobody to read for any more.
+priv fn Source.wait_or_show(s: Source, core: Core, mut g: bff.store.Gather, store: bff.store.Store, mut shown: Shown) -> bool needs { std.os.Libc, terminal.TermWakeSys } {
+    if shown.hidden && !s.hold {
+        let since = (std.perf.now_ns() - shown.at) / 1_000_000
+        let ready = s.wait(if since < TAIL_DELAY_MS { (TAIL_DELAY_MS - since).to_i32() } else { 0 })
+        if ready != .Timeout { return ready == .Ready }
+        if move g.peek() is .Some(chunk) { store.set_tail(move chunk) }
+        shown.hidden = false
+        shown.at = std.perf.now_ns()
+        if !core.input_changed(s.store) { return false }
+    }
+    s.wait(-1) == .Ready
+}
+
+/// Whether some records are not on show, when that last changed, and whether all search threads run.
+priv struct Shown { priv hidden: bool, priv at: u64, priv crewed: bool }
+
+pub fn Source.read(s: Source, core: Core, store: bff.store.Store) needs { std.sys.Threads, std.os.Libc, terminal.TermWakeSys } {
+    let g = bff.store.Gather.new(store.separator)
+    let shown = Shown { hidden: false, at: 0, crewed: false }
+    let packer = bff.store.Packer.new()
+    loop {
+        if !s.wait_or_show(core, mut g, store, mut shown) { return }
+        if read_some(s.fd.borrow(), mut g) == 0 { break }
+        shown.hidden = true
+        if g.is_full() {
+            seal(mut g, store)
+            if !shown.crewed {
+                shown.crewed = true
+                hire(s.core, std.u64.MAX)
+            }
+            if s.hold { core.forget_old(store) } else if !core.input_changed(s.store) { return }
+            // Input that comes faster than the search threads can pack it would take too much memory.
+            if store.unpacked() > MAX_UNPACKED { let _ = store.pack_one(mut packer) }
+        }
+    }
+    g.end_input()
+    seal(mut g, store)
+    store.finish()
+    let _ = core.input_changed(s.store)
+}
+
+pub fn Source.run(move s: Source) needs { std.sys.Threads, std.os.Libc, terminal.TermWakeSys } {
+    std.sync.Shared.with<Core, ()>(s.core, { core: Core =>
+        std.sync.Shared.with<bff.store.Store, ()>(s.store, { store: bff.store.Store => s.read(core, store) })
+    })
+    s.release()
+}
+
+pub fn Source.release(move s: Source) needs { std.os.Libc } {
+    let Source { core, store, fd, owned, stopped } = move s
+    if owned { std.os.close_quiet(move fd) } else { let _ = std.os.into_raw(move fd) }
+    std.os.close_quiet(move stopped)
+    release_store(move store)
+    release_core(move core)
+}

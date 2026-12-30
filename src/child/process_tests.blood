@@ -1,0 +1,265 @@
+/// Real processes: hostile text, cancelling, limits and cleaning up.
+namespace bff.child
+
+/// The output of a preview, and whether it ended within ten seconds.
+priv fn collect(mut r: Runner, job: u64) -> (Vec<u8>, bool) needs { Posix, std.os.Libc, terminal.TermWakeSys } {
+    let text: Vec<u8> = []
+    let deadline = std.perf.now_ns() + 10 * SECOND
+    while std.perf.now_ns() < deadline {
+        for event in r.poll() {
+            match event {
+                .Output { job: from, bytes } => {
+                    assert from == job
+                    text.push_bytes(bytes)
+                },
+                .Done { job: from, .. } => if from == job { return (text, true) },
+            }
+        }
+        pause(1)
+    }
+    (text, false)
+}
+
+/// The number on the first line a preview prints; 0 if none comes within ten seconds.
+priv fn first_number(mut r: Runner) -> i32 needs { Posix, std.os.Libc, terminal.TermWakeSys } {
+    let text: Vec<u8> = []
+    let deadline = std.perf.now_ns() + 10 * SECOND
+    while std.bytes.find_byte_opt(text, '\n') is .None && std.perf.now_ns() < deadline {
+        for event in r.poll() { if event is .Output { bytes, .. } { text.push_bytes(bytes) } }
+        pause(1)
+    }
+    (bff.fields.parse_int(text_of(first_line(text))) ?? 0).to_i32()
+}
+
+priv fn pause(ms: u64) needs { Posix } {
+    let none: [Watch; 1] = [Watch { fd: -1, events: 0, ready: 0 }]
+    let _ = try Posix.poll(mut none, 1, ms.to_i32())
+}
+
+/// Whether the process is gone within two seconds.
+priv fn gone(pid: i32) -> bool needs { Posix } {
+    for _ in 0..200 {
+        if Posix.kill(pid, 0) != 0 { return true }
+        pause(10)
+    }
+    false
+}
+
+priv fn exists(path: str) -> bool needs { std.os.Libc } {
+    let content = std.bytes.Bytes.new()
+    (try std.os.read_file(path, mut content)) is .Ok(_)
+}
+
+/// Prints its arguments, each followed by a NUL.
+priv const PRINT_ARGUMENTS: str = "/usr/bin/python3 -c 'import os,sys; [sys.stdout.buffer.write(os.fsencode(a) + bytes(1)) for a in sys.argv[1:]]' "
+
+test "hostile items arrive byte for byte" {
+    provide { std.sys.SystemEnv, Posix, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, terminal.TermWakeSys } {
+        let texts: Vec<Vec<u8>> = []
+        for text in [
+            "'", "''", "\"", "\\", "\\'", "$$(echo ran)", "`echo ran`", "$$HOME", "a\nb\n", "\n", "-x", "--", "-c",
+            "; exit 1", "&& false", "| cat", "* ? [a]", "~", "!!", "#x", "\t \r", "", "{}", "{q}", "\\{}", "\x1b[31mred", "日本語 é",
+        ] { texts.push(std.bytes.of_str(text)) }
+        texts.push(b"\xff\xfe\x80'\xc3".to_vec())
+        let every: Vec<u8> = []
+        for b in 1..=255u64 { every.push(b.to_u8()) }
+        texts.push(every)
+        let items: Vec<Item> = []
+        let expected: Vec<u8> = []
+        for text in texts {
+            items.push(Item { text: text.clone(), index: .Some(0) })
+            expected.push_bytes(text)
+            expected.push(0)
+        }
+        let context = Context { current: .Some(items[0].clone()), selected: items }
+        let command = expand("$PRINT_ARGUMENTS{+}", sh(), .Blank, context)?
+        let r = Runner.open(sh(), .None)
+        let job = r.start(.Capture, move command, Env.inherited())
+        let event = r.wait(job, 20 * SECOND)
+        r.close()
+        let .Some(.Done { output, error, .. }) = event else { assert false; return }
+        assert error is .None
+        assert output == expected
+    }
+}
+
+test "a megabyte goes through a file but not through an argument" {
+    provide { std.sys.SystemEnv, Posix, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, terminal.TermWakeSys } {
+        let big = Vec.filled<u8>(1_200_000, '\'')
+        let context = Context { current: .Some(Item { text: big.clone(), index: .Some(0) }) }
+        let command = expand("cat {f}", sh(), .Blank, context)?
+        let path = command.files[0].clone()
+        let too_long = expand("echo {}{f}", sh(), .Blank, context)?
+        let second = too_long.files[0].clone()
+        let r = Runner.open(sh(), .None)
+        let job = r.start(.Capture, move command, Env.inherited())
+        let event = r.wait(job, 20 * SECOND)
+        let refused = r.start(.Capture, move too_long, Env.inherited())
+        let refusal = r.wait(refused, 5 * SECOND)
+        r.close()
+        let .Some(.Done { output, .. }) = event else { assert false; return }
+        big.push('\n')
+        assert output == big
+        assert !exists(path)
+        let .Some(.Done { error, .. }) = refusal else { assert false; return }
+        assert error is .Some(_)
+        assert !exists(second)
+    }
+}
+
+test "a NUL is refused with a reason" {
+    provide { std.sys.SystemEnv, Posix, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, terminal.TermWakeSys } {
+        let r = Runner.open(sh(), .None)
+        let job = r.start(.Capture, Command { text: b"echo a\0b".to_vec(), files: [] }, Env.inherited())
+        let event = r.wait(job, SECOND)
+        r.close()
+        let .Some(.Done { error, .. }) = event else { assert false; return }
+        assert error == .Some("the command contains a NUL")
+    }
+}
+
+test "a new preview replaces one that ignores SIGTERM, with its children" {
+    provide { std.sys.SystemEnv, Posix, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, terminal.TermWakeSys } {
+        let r = Runner.open(sh(), .None)
+        let env = Env.inherited()
+        let old = r.start(.Preview, command("trap '' TERM HUP INT; sleep 60 & echo $$!; while :; do sleep 60; done"), env)
+        let child = first_number(mut r)
+        let new = r.start(.Preview, command("echo new"), env)
+        let running = r.is_running(old)
+        let (text, ended) = collect(mut r, new)
+        r.close()
+        assert child > 1
+        assert !running
+        assert ended && text_of(text) == "new\n"
+        assert gone(child)
+    }
+}
+
+test "late output of an old preview is never seen" {
+    provide { std.sys.SystemEnv, Posix, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, terminal.TermWakeSys } {
+        let r = Runner.open(sh(), .None)
+        let env = Env.inherited()
+        let last: u64 = 0
+        for i in 0..60u64 {
+            last = r.start(.Preview, command("echo $i; echo $i; sleep 0.01; echo end $i"), env)
+            if i % 3 == 0 { pause(i % 20) }
+        }
+        let (text, ended) = collect(mut r, last)
+        r.close()
+        assert ended && text_of(text) == "59\n59\nend 59\n"
+    }
+}
+
+test "endless output is held back and cancelled" {
+    provide { std.sys.SystemEnv, Posix, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, terminal.TermWakeSys } {
+        let r = Runner.open(sh(), .None)
+        let job = r.start(.Preview, command("echo $$$$; exec yes"), Env.inherited())
+        pause(300)
+        let first: Vec<u8> = []
+        for event in r.poll() { if event is .Output { bytes, .. } { first.push_bytes(bytes) } }
+        r.cancel(job)
+        r.close()
+        assert first.len() <= (WAITING + 1) * CHUNK
+        let pid = (bff.fields.parse_int(text_of(first_line(first))) ?? 0).to_i32()
+        assert pid > 1
+        assert gone(pid)
+    }
+}
+
+test "shutdown leaves no process and no file" {
+    provide { std.sys.SystemEnv, Posix, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, terminal.TermWakeSys } {
+        let env = Env.inherited()
+        let preview = expand("echo $$$$; trap '' TERM; cat {f}; while :; do sleep 60; done", sh(), .Blank, Context { current: .Some(item("x")) })?
+        let path = preview.files[0].clone()
+        let r = Runner.open(sh(), .None)
+        let _ = r.start(.Preview, move preview, env)
+        let pid = first_number(mut r)
+        let _ = r.start(.Silent, command("sleep 60"), env)
+        let from = std.perf.now_ns()
+        r.shutdown()
+        let took = std.perf.now_ns() - from
+        r.close()
+        assert pid > 1
+        assert took < SHUTDOWN_NS
+        assert gone(pid)
+        assert !exists(path)
+    }
+}
+
+test "a reload hands over its output and stops when replaced" {
+    provide { std.sys.SystemEnv, Posix, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, terminal.TermWakeSys } {
+        let r = Runner.open(sh(), .None)
+        let env = Env.inherited()
+        let (first, one) = r.start_reload(command("echo a; exec sleep 60"), env)
+        let (second, two) = r.start_reload(command("printf 'b\\nc\\n'; exit 2"), env)
+        let running = r.is_running(first)
+        let text = std.bytes.Bytes.new()
+        if two is .Some(new) {
+            let fd = std.os.from_raw(new)
+            while ((try text.read_from_fd_upto(fd, 100)).ok() ?? 0u64) > 0 {}
+            std.os.close_quiet(move fd)
+        }
+        if one is .Some(old) { close_fd(old) }
+        let event = r.wait(second, 5 * SECOND)
+        r.close()
+        assert !running
+        assert text_of(text) == "b\nc\n"
+        let .Some(.Done { exit, .. }) = event else { assert false; return }
+        assert exit == .Code(2)
+    }
+}
+
+test "variables reach the command" {
+    provide { std.sys.SystemEnv, Posix, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, terminal.TermWakeSys } {
+        let r = Runner.open(sh(), .None)
+        let vars = Vars {
+            query: b"a 'b'\n$x".to_vec(), matched: 3, current: .Some(b"\xff item".to_vec()),
+            preview: .Some(Pane { lines: 10, columns: 20, top: 1, left: 2 }),
+        }
+        let print = "printf '%s|' \"$$FZF_QUERY\" \"$$FZF_MATCH_COUNT\" \"$$FZF_CURRENT_ITEM\" \"$$FZF_PREVIEW_LINES\" \"$$COLUMNS\" \"$$FZF_DIRECTION\""
+        let job = r.start(.Capture, command(print), environment(vars, true))
+        let event = r.wait(job, 5 * SECOND)
+        r.close()
+        let .Some(.Done { output, .. }) = event else { assert false; return }
+        assert output == b"a 'b'\n$x|3|\xff item|10|20|up|".to_vec()
+        vars.current = .Some(b"a\0b".to_vec())
+        assert !environment(vars, false).words.any({ word => std.bytes.starts_with(word, "FZF_CURRENT_ITEM=") })
+    }
+}
+
+/// The lowest free descriptor, which rises if any leak.
+priv fn free_fd() -> i32 needs { Posix, std.os.Libc } fails { Failed } {
+    let ends = open_pipe()?
+    close_fd(ends.read)
+    close_fd(ends.write)
+    ends.read
+}
+
+test "hundreds of replaced previews leak no descriptor" {
+    provide { std.sys.SystemEnv, Posix, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, terminal.TermWakeSys } {
+        let before = free_fd()?
+        let r = Runner.open(sh(), .None)
+        let env = Env.inherited()
+        for i in 0..300u64 {
+            let _ = r.start(.Preview, command("echo $i"), env)
+            let _ = r.poll()
+        }
+        r.shutdown()
+        r.close()
+        assert free_fd()? == before
+    }
+}
+
+test "a process that left the group can't hold up a cancel" {
+    provide { std.sys.SystemEnv, Posix, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, terminal.TermWakeSys } {
+        let r = Runner.open(sh(), .None)
+        let script = "exec /usr/bin/python3 -c 'import os,time; os.fork() or (os.setsid(), print(1, flush=True), time.sleep(4)); time.sleep(4)'"
+        let job = r.start(.Preview, command(script), Env.inherited())
+        let started = first_number(mut r)
+        let from = std.perf.now_ns()
+        r.cancel(job)
+        r.close()
+        assert started == 1
+        assert std.perf.now_ns() - from < SECOND
+    }
+}

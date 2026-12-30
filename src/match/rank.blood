@@ -1,0 +1,164 @@
+/// Ordering of matching lines.
+namespace bff.match
+
+@derive(Copy, Eq, Show)
+pub enum Criterion { Score, Chunk, Length, Begin, End, Pathname }
+
+/// Part of a line to search in, starting at character `start` of the line.
+pub struct Part { pub line: Line, pub start: u64 }
+
+pub struct Ranking {
+    /// Most important first, at most four.
+    pub criteria: Vec<Criterion>
+    pub search: Search
+}
+
+/// The first of the tiebreaks that has a preferred direction decides which end of a line wins.
+pub fn Ranking.new(move criteria: Vec<Criterion>, greedy: bool) -> Ranking {
+    let search = Search { greedy }
+    // From the last to the first, so that the first one wins. The leading score has no say.
+    for i in 1..criteria.len() {
+        match criteria[criteria.len() - i] {
+            .Chunk => search.trace = true,
+            .Begin => search.backward = false,
+            .End => search.backward = true,
+            .Pathname => {
+                search.trace = true
+                search.backward = true
+            },
+            .Score | .Length => {},
+        }
+    }
+    Ranking { criteria, search }
+}
+
+/// Searches the parts in order; the first that matches wins, even if a later one is better.
+priv fn find_in_parts(parts: [Part], needle: bff.query.Needle, kind: bff.query.Kind, search: Search) -> Option<Match> {
+    for part in parts {
+        if find(part.line, needle, kind, search) is .Some(m) {
+            return .Some(Match { start: m.start + part.start, end: m.end + part.start, score: m.score })
+        }
+    }
+    .None
+}
+
+/// The first term that matches wins, even if a later one is better.
+/// An inverse term that holds matches nothing in particular.
+priv fn find_group(parts: [Part], group: [bff.query.Term], search: Search) -> Option<Match> {
+    let held: Option<Match> = .None
+    for term in group {
+        let m = find_in_parts(parts, term.needle, term.kind, search)
+        if m is .None && term.decomposed is .Some(needle) { m = find_in_parts(parts, needle, term.kind, search) }
+        if term.inverse {
+            if m is .None { held = .Some(Match { start: 0, end: 0, score: 0 }) }
+        } else if m is .Some(_) {
+            return m
+        }
+    }
+    held
+}
+
+/// The largest value of a criterion. fzf stores 16 bits.
+priv const LIMIT: i64 = 65535
+
+/// The extent of all matches in a line.
+@derive(Copy) priv struct Bounds { priv start: i64, priv first_end: i64, priv end: i64 }
+
+priv fn bounds_of(matches: [Match], simple: bool) -> Option<Bounds> {
+    // fzf clips the minima, except on its shortcut for a single fuzzy term.
+    let clip: i64 = if simple { std.i64.MAX } else { LIMIT }
+    let bounds = Bounds { start: clip, first_end: clip, end: 0 }
+    for m in matches {
+        if m.start == m.end { continue }
+        bounds.start = std.num.min(bounds.start, m.start.to_i64())
+        bounds.first_end = std.num.min(bounds.first_end, m.end.to_i64())
+        bounds.end = std.num.max(bounds.end, m.end.to_i64())
+    }
+    if bounds.end == 0 { .None } else { .Some(bounds) }
+}
+
+/// The width of the words that the matches touch.
+priv fn chunk_width(text: [u32], bounds: Bounds) -> i64 {
+    let start = bounds.start.to_u64()
+    let end = bounds.end.to_u64()
+    while start > 0 && !bff.text.is_space(text[start - 1]) { start -= 1 }
+    while end < text.len() && !bff.text.is_space(text[end]) { end += 1 }
+    (end - start).to_i64()
+}
+
+/// The distance from the last separator, if the match starts after it.
+priv fn pathname_distance(text: [u32], bounds: Bounds) -> i64 {
+    let separator: i64 = -1
+    for i in 0..text.len() {
+        if text[i] == '/' || text[i] == '\\' { separator = i.to_i64() }
+    }
+    if separator <= bounds.start { bounds.start - separator } else { LIMIT }
+}
+
+priv fn trimmed_length(text: [u32]) -> i64 {
+    let leading = bff.text.leading_spaces(text)
+    let length = if leading == text.len() { 0 } else { text.len() - leading - bff.text.trailing_spaces(text) }
+    std.num.min(length.to_i64(), LIMIT)
+}
+
+/// Smaller is better, whatever the criterion.
+priv fn criterion_value(criterion: Criterion, text: [u32], score: i64, found: Option<Bounds>) -> i64 {
+    if criterion == .Score { return LIMIT - std.num.clamp(score, 0, LIMIT) }
+    if criterion == .Length { return trimmed_length(text) }
+    let .Some(bounds) = found else { return LIMIT }
+    let indent = std.num.min(bff.text.leading_spaces(text).to_i64(), bounds.start)
+    match criterion {
+        .Chunk => chunk_width(text, bounds),
+        .Pathname => pathname_distance(text, bounds),
+        // The end of the first match, not its start.
+        .Begin => bounds.first_end - indent,
+        _ => LIMIT - LIMIT * (bounds.end - indent) / (trimmed_length(text) + 1),
+    }
+}
+
+/// The sort key of a line, smaller for better matches, or `None` if it doesn't match.
+/// `parts` are the fields to search, or the whole line if `whole`.
+pub fn rank(query: bff.query.Query, text: [u32], parts: [Part], whole: bool, ranking: Ranking) -> Option<u64> {
+    let matches: Vec<Match> = []
+    let score: i64 = 0
+    for group in query.groups {
+        let m: Match = find_group(parts, group, ranking.search)?
+        matches.push(m)
+        score += m.score
+    }
+    let found = bounds_of(matches, whole && query.is_single_fuzzy())
+    let key: u64 = 0
+    for criterion in ranking.criteria {
+        let value = std.num.clamp(criterion_value(criterion, text, score, found), 0, LIMIT)
+        key = key << 16 | value.to_u64()
+    }
+    .Some(key)
+}
+
+/// The characters of the line that the query matches, in rising order.
+pub fn matched_characters(query: bff.query.Query, parts: [Part], search: Search) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for group in query.groups { push_group(parts, group, search, mut out) }
+    out.sort_unstable()
+    out.dedup()
+    out
+}
+
+/// As `find_group` does, only the first term that matches counts.
+priv fn push_group(parts: [Part], group: [bff.query.Term], search: Search, mut out: Vec<u64>) {
+    for term in group {
+        if term.inverse { continue }
+        if push_term(parts, term.needle, term.kind, search, mut out) { return }
+        if term.decomposed is .Some(needle) { if push_term(parts, needle, term.kind, search, mut out) { return } }
+    }
+}
+
+priv fn push_term(parts: [Part], needle: bff.query.Needle, kind: bff.query.Kind, search: Search, mut out: Vec<u64>) -> bool {
+    for part in parts {
+        if positions(part.line, needle, kind, search) is .Some(found) {
+            for i in found { out.push(i + part.start) }
+            return true
+        }
+    }
+    false
+}

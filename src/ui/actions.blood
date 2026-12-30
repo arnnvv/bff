@@ -1,0 +1,368 @@
+/// Actions that only change the state. Each function says whether the action was one of its own.
+namespace bff.ui
+
+/// What a binding did that the event loop has to follow up.
+@derive(Copy)
+pub struct Changes {
+    /// Deleting backwards had nothing to delete.
+    pub reached_start: bool = false
+    /// The layout may be different.
+    pub layout: bool = false
+    /// Everything on the terminal must be drawn again.
+    pub redraw: bool = false
+    pub bell: bool = false
+}
+
+priv fn State.words(s: State) -> Words { if s.o.filepath_word { .Path } else { .Text } }
+
+/// Editing the query. `key` is the pressed key, for `put` without an argument.
+pub fn State.edit(mut s: State, action: bff.cli.Action, key: Option<bff.cli.Key>, mut done: Changes) -> bool {
+    let end = s.editor.text.len()
+    let at = s.editor.cursor
+    match action {
+        .BeginningOfLine => s.editor.cursor = 0,
+        .EndOfLine => s.editor.cursor = end,
+        .BackwardChar => s.editor.cursor = less(at, 1),
+        .ForwardChar => s.editor.cursor = std.num.min(at + 1, end),
+        .BackwardWord => s.editor.cursor = s.editor.word_start(s.words()),
+        .ForwardWord => s.editor.cursor = s.editor.word_end(s.words()),
+        .BackwardSubword => s.editor.cursor = s.editor.word_start(.Parts),
+        .ForwardSubword => s.editor.cursor = s.editor.word_end(.Parts),
+        .BackwardDeleteChar => s.kill_back(less(at, 1), false, mut done),
+        .DeleteChar => { let _ = s.editor.delete_after() },
+        .KillLine => s.editor.kill(at, end),
+        .KillWord => s.editor.kill(at, s.editor.word_end(s.words())),
+        .KillSubword => s.editor.kill(at, s.editor.word_end(.Parts)),
+        .BackwardKillWord => s.kill_back(s.editor.word_start(s.words()), true, mut done),
+        .BackwardKillSubword => s.kill_back(s.editor.word_start(.Parts), true, mut done),
+        .UnixWordRubout => s.kill_back(s.editor.word_start(.Blank), true, mut done),
+        .UnixLineDiscard => s.kill_back(0, true, mut done),
+        .Yank => { let text = s.editor.killed.clone(); s.editor.insert(text) },
+        .ClearQuery => s.editor.set([]),
+        .PreviousHistory => s.recall(true),
+        .NextHistory => s.recall(false),
+        .Put(text) => s.editor.insert(bff.text.decode(std.bytes.of_str(text))),
+        .PutKey => if key is .Some(.Char(c)) { s.editor.insert([c]) },
+        _ => return false,
+    }
+    true
+}
+
+priv fn State.kill_back(mut s: State, from: u64, keep: bool, mut done: Changes) {
+    if s.editor.text.is_empty() { done.reached_start = true }
+    if keep { s.editor.kill(from, s.editor.cursor) } else { s.editor.delete_before() }
+}
+
+priv fn State.recall(mut s: State, back: bool) {
+    let query = std.text.from_utf8_lossy(s.editor.bytes())
+    let .Some(history) = std.mem.replace(mut s.o.history, .None) else { return }
+    history.edit(query)
+    let line = if back { history.previous() } else { history.next() }
+    s.editor.set(std.bytes.of_str(line))
+    s.o.history = .Some(history)
+}
+
+/// Moving through the list and selecting.
+pub fn State.move_or_select(mut s: State, mut session: bff.engine.Session, action: bff.cli.Action) -> bool {
+    match action {
+        .Up => { let _ = s.step(1, true) },
+        .Down => { let _ = s.step(-1, true) },
+        .UpMatch => s.step_to_match(mut session, 1),
+        .DownMatch => s.step_to_match(mut session, -1),
+        .UpSelected => s.step_to_selected(mut session, true),
+        .DownSelected => s.step_to_selected(mut session, false),
+        .First => s.go_and_settle(mut session, 0),
+        .Last => s.go_and_settle(mut session, s.count().to_i64() - 1),
+        .Best => {
+            let position = s.best(mut session)
+            s.go_and_settle(mut session, position)
+        },
+        .Position(n) => s.go_and_settle(mut session, if n > 0 { n - 1 } else if n < 0 { n + s.count().to_i64() } else { 0 }),
+        .PageUp => s.page(mut session, true, false),
+        .PageDown => s.page(mut session, false, false),
+        .HalfPageUp => s.page(mut session, true, true),
+        .HalfPageDown => s.page(mut session, false, true),
+        .OffsetUp => s.scroll_list(mut session, true),
+        .OffsetDown => s.scroll_list(mut session, false),
+        .OffsetMiddle => s.center(mut session),
+        .Toggle => { let _ = s.toggle_current(mut session) },
+        .ToggleIn => s.toggle_and_step(mut session, if s.o.layout is .Default { -1 } else { 1 }),
+        .ToggleOut => s.toggle_and_step(mut session, if s.o.layout is .Default { 1 } else { -1 }),
+        .ToggleAll => s.toggle_all(mut session),
+        .Select => if s.current_item(mut session) is .Some(id) { let _ = s.select(id) },
+        .Deselect => if s.current_item(mut session) is .Some(id) && s.is_selected(id) { s.deselect(id) },
+        .SelectAll => s.select_all(mut session),
+        .DeselectAll => for id in s.matches(mut session) { if s.is_selected(id) { s.deselect(id) } },
+        .ClearSelection => s.clear_selection(),
+        .ChangeMulti(limit) => {
+            if s.o.multi > 0 && limit != s.o.multi { s.clear_selection() }
+            s.o.multi = limit
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn State.go_and_settle(mut s: State, mut session: bff.engine.Session, position: i64) {
+    let _ = s.go_to(position)
+    s.settle(mut session)
+}
+
+/// Where the best match is in the list.
+priv fn State.best(s: State, mut session: bff.engine.Session) -> i64 {
+    if !s.o.raw || s.view.matched == 0 { return 0 }
+    let .Some(id) = session.at(s.view, 0) else { return 0 }
+    (s.position_of(mut session, id) ?? 0).to_i64()
+}
+
+priv fn State.step_to_match(mut s: State, mut session: bff.engine.Session, up: i64) {
+    let old = s.cursor
+    loop {
+        let moved = s.step(up, true)
+        if !s.o.raw { return }
+        if s.current_item(mut session) is .Some(id) && session.rank_of(s.view, id) is .Some(_) { return }
+        if !moved || s.cursor == old { break }
+    }
+    s.cursor = old
+}
+
+priv fn State.step_to_selected(mut s: State, mut session: bff.engine.Session, up: bool) {
+    let count = s.count()
+    if s.selected.is_empty() { return }
+    let forward = up == (s.o.layout is .Default)
+    for i in 1..count {
+        let position = (s.cursor + if forward { i } else { count - i }) % count
+        if s.item_at(mut session, position) is .Some(id) && s.is_selected(id) {
+            s.cursor = position
+            return
+        }
+    }
+}
+
+priv fn State.toggle_current(mut s: State, mut session: bff.engine.Session) -> bool {
+    if s.o.multi == 0 { return false }
+    if s.current_item(mut session) is .Some(id) { s.toggle(id) } else { false }
+}
+
+priv fn State.toggle_and_step(mut s: State, mut session: bff.engine.Session, up: i64) {
+    if s.toggle_current(mut session) { let _ = s.step(up, true) }
+}
+
+/// All matches, best first.
+pub fn State.matches(s: State, mut session: bff.engine.Session) -> Vec<bff.engine.ItemId> {
+    let ids: Vec<bff.engine.ItemId> = []
+    session.each_match(s.view, { id => ids.push(id) })
+    ids
+}
+
+priv fn State.select_all(mut s: State, mut session: bff.engine.Session) {
+    if s.o.multi == 0 { return }
+    for id in s.matches(mut session) { if !s.select(id) { return } }
+}
+
+priv fn State.toggle_all(mut s: State, mut session: bff.engine.Session) {
+    if s.o.multi == 0 { return }
+    let others: Vec<bff.engine.ItemId> = []
+    for id in s.matches(mut session) { if s.is_selected(id) { s.deselect(id) } else { others.push(id) } }
+    for id in others { if !s.select(id) { return } }
+}
+
+/// How things look.
+pub fn State.look(mut s: State, mut session: bff.engine.Session, action: bff.cli.Action, mut done: Changes) -> bool {
+    match action {
+        .Ignore | .Click => {},
+        .Bell => done.bell = true,
+        .ClearScreen => done.redraw = true,
+        .ToggleWrap => {
+            s.o.wrap = !s.o.wrap
+            s.o.wrap_word = s.o.wrap_word && s.o.wrap
+        },
+        .ToggleWrapWord => {
+            s.o.wrap_word = !s.o.wrap_word
+            s.o.wrap = s.o.wrap_word
+        },
+        .ToggleMultiLine => s.o.multi_line = !s.o.multi_line,
+        .ToggleHscroll => s.o.hscroll = !s.o.hscroll,
+        .ShowInput => s.o.no_input = false,
+        .HideInput => s.o.no_input = true,
+        .ToggleInput => s.o.no_input = !s.o.no_input,
+        .ShowHeader => s.header_shown = true,
+        .HideHeader => s.header_shown = false,
+        .ToggleHeader => s.header_shown = !s.header_shown,
+        .EnableRaw => s.set_raw(mut session, true),
+        .DisableRaw => s.set_raw(mut session, false),
+        .ToggleRaw => s.set_raw(mut session, !s.o.raw),
+        .Jump => if s.count() > 0 { s.jumping = .Move },
+        .JumpAccept => if s.count() > 0 { s.jumping = .Accept },
+        .ToggleTrack => s.tracking = match s.tracking { .Off => .On, .On => .Off, other => other },
+        .ToggleTrackCurrent => s.tracking = match s.tracking {
+            .Off => .Current { id: s.current_item(mut session) },
+            .Current { .. } => .Off,
+            .On => .On,
+        },
+        .TrackCurrent => if !(s.tracking is .On) { s.tracking = .Current { id: s.current_item(mut session) } },
+        .UntrackCurrent => if s.tracking is .Current { .. } { s.tracking = .Off },
+        _ => return false,
+    }
+    done.layout = done.layout || action is .ShowInput | .HideInput | .ToggleInput | .ShowHeader | .HideHeader | .ToggleHeader
+    true
+}
+
+/// Switches between all items and only the matching ones, staying at the same or the closest item.
+priv fn State.set_raw(mut s: State, mut session: bff.engine.Session, raw: bool) {
+    if s.o.raw == raw { return }
+    let from_top = s.cursor.to_i64() - s.offset.to_i64()
+    let item = s.current_item(mut session)
+    if !raw && item is .Some(id) && session.rank_of(s.view, id) is .None { item = s.closest_match(mut session) }
+    s.o.raw = raw
+    if !raw {
+        for id in s.selection() { if session.rank_of(s.view, id) is .None { s.deselect(id) } }
+    }
+    if item is .Some(id) {
+        s.cursor = s.position_of(mut session, id) ?? 0
+        s.offset = std.num.max(s.cursor.to_i64() - from_top, 0).to_u64()
+    }
+}
+
+priv fn State.closest_match(s: State, mut session: bff.engine.Session) -> Option<bff.engine.ItemId> {
+    for distance in 1..s.count() {
+        for position in [s.cursor + distance, if distance <= s.cursor { s.cursor - distance } else { std.u64.MAX }] {
+            if s.item_at(mut session, position) is .Some(id) && session.rank_of(s.view, id) is .Some(_) { return .Some(id) }
+        }
+    }
+    .None
+}
+
+/// Scrolling and changing the preview window.
+pub fn State.scroll_preview(mut s: State, action: bff.cli.Action) -> bool {
+    let page = s.preview_page()
+    let cycle = s.window().cycle
+    let shown = s.windows.preview is .Some(_)
+    match action {
+        .PreviewUp(.First) => if shown { s.preview.scroll_by(page, -1, cycle) },
+        .PreviewDown(.First) => if shown { s.preview.scroll_by(page, 1, cycle) },
+        .PreviewPageUp(.First) => if shown { s.preview.scroll_page(page, false, 1, cycle) },
+        .PreviewPageDown(.First) => if shown { s.preview.scroll_page(page, true, 1, cycle) },
+        .PreviewHalfPageUp(.First) => if shown { s.preview.scroll_page(page, false, 2, cycle) },
+        .PreviewHalfPageDown(.First) => if shown { s.preview.scroll_page(page, true, 2, cycle) },
+        .PreviewTop(.First) => if shown { s.preview.top(page) },
+        .PreviewBottom(.First) => if shown { s.preview.bottom(page) },
+        .TogglePreviewWrap(.First) => if shown { s.wrap_preview(!page.wrap, page.by_word && !page.wrap) },
+        .TogglePreviewWrapWord(.First) => if shown { s.wrap_preview(!page.by_word, !page.by_word) },
+        _ => return false,
+    }
+    true
+}
+
+priv fn State.wrap_preview(mut s: State, wrap: bool, by_word: bool) {
+    s.change_window({ mut w: bff.cli.PreviewWindow =>
+        w.wrap = wrap
+        w.wrap_word = by_word
+    })
+    s.preview.keep_up(s.preview_page())
+}
+
+/// Changes the options of the preview window in use, which may be the one for small screens.
+pub fn State.change_window(mut s: State, change: |mut bff.cli.PreviewWindow| -> ()) {
+    if s.windows.alternative && s.o.preview.window.alternative is .Some(other) {
+        let window = other.view().window.clone()
+        change(mut window)
+        s.o.preview.window.alternative = .Some(Box.new(bff.cli.Alternative { threshold: other.view().threshold, window }))
+        return
+    }
+    change(mut s.o.preview.window)
+}
+
+/// Sets one of the texts on the screen. False if it needs more than the state.
+pub fn State.set_field(mut s: State, field: bff.cli.Field, text: str, mut done: Changes) -> bool {
+    match field {
+        .Query => s.editor.set(std.bytes.of_str(text)),
+        .Prompt => s.set_prompt(text.clone()),
+        .Ghost => s.o.ghost = text.clone(),
+        .Pointer => if bff.ansi.width(std.bytes.of_str(text), 0, 1) <= 2 { s.o.pointer = .Some(text.clone()) },
+        .Header => {
+            let lines = field_lines(text)
+            done.layout = done.layout || lines.len() != s.o.header.len()
+            s.header = styled_lines(lines)
+            s.o.header = lines
+            s.header_click = .{}
+        },
+        .Footer => {
+            let lines = field_lines(text)
+            done.layout = done.layout || lines.len() != s.o.footer.len()
+            s.footer = styled_lines(lines)
+            s.o.footer = lines
+            s.footer_click = .{}
+        },
+        .InfoCommand => s.o.info_command = text.clone(),
+        .Search => s.search = .Some(std.bytes.of_str(text)),
+        .BorderLabel => s.o.border_label.text = text.clone(),
+        .ListLabel => s.o.list_label.text = text.clone(),
+        .InputLabel => s.o.input_label.text = text.clone(),
+        .HeaderLabel => s.o.header_label.text = text.clone(),
+        .FooterLabel => s.o.footer_label.text = text.clone(),
+        .PreviewLabel(.First) => s.o.preview.label.text = text.clone(),
+        _ => return false,
+    }
+    true
+}
+
+priv fn field_lines(text: str) -> Vec<str> {
+    if text.is_empty() { return [] }
+    let lines = [line.clone() for line in text.split("\n")]
+    if text.ends_with("\n") { lines.truncate(lines.len() - 1) }
+    lines
+}
+
+/// The value after the current one in a list like `1|2|3`, and the list turned so that it is the last.
+pub fn next_value(list: str, is_current: |str| -> bool, is_valid: |str| -> bool) -> (str, str) {
+    let values = list.split("|")
+    let count = values.len()
+    let start: u64 = 0
+    let applied = values[count - 1]
+    if !(is_valid(applied) && is_current(applied)) {
+        for i in 0..count {
+            if is_valid(values[i]) && is_current(values[i]) {
+                start = i + 1
+                break
+            }
+        }
+    }
+    for i in 0..count {
+        let pick = (start + i) % count
+        if !is_valid(values[pick]) || is_current(values[pick]) { continue }
+        let turned: Vec<str> = []
+        for j in 1..count + 1 { turned.push(values[(pick + j) % count].clone()) }
+        return (values[pick].clone(), std.text.join(turned, "|"))
+    }
+    for value in values { if is_valid(value) { return (value.clone(), list.clone()) } }
+    (values[0].clone(), list.clone())
+}
+
+/// `Reload { .. }` is `reload`, as `$FZF_ACTION` wants it.
+pub fn action_name(action: bff.cli.Action) -> str {
+    match action {
+        .ChangeField { field, .. } => "change-${kebab("$field")}",
+        .TransformField { field, background, .. } => "${if background { "bg-" } else { "" }}transform-${kebab("$field")}",
+        .Transform { background: true, .. } => "bg-transform",
+        .Reload { sync: true, .. } => "reload-sync",
+        .PutKey => "put",
+        _ => kebab("$action"),
+    }
+}
+
+/// `BackwardChar(..)` becomes `backward-char`.
+priv fn kebab(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        if c >= 'A' && c <= 'Z' {
+            if !out.is_empty() { out.push("-") }
+            out.push(std.text.from_scalar(c + 32))
+        } else if c >= 'a' && c <= 'z' {
+            out.push(std.text.from_scalar(c))
+        } else {
+            break
+        }
+    }
+    out
+}

@@ -1,0 +1,100 @@
+/// The `bff` command.
+namespace bff
+
+priv const NO_MATCH: u8 = 1
+priv const ERROR: u8 = 2
+
+/// `--filter`, from the same input as the finder.
+priv fn filter(options: bff.cli.Options, text: [u8]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, std.sys.Threads, std.tasks.Tasks, terminal.TermWakeSys, terminal.TermWakeCtlSys, bff.child.Posix, bff.walk.Pipes } fails { std.sys.IoError } {
+    let command = std.sys.Env.var_non_empty("FZF_DEFAULT_COMMAND")
+    let found = if !std.sys.Stdio.is_tty(0) {
+        filter_fd(0, text, options)?
+    } else if command is .Some(template) {
+        filter_command(template, text, options)?
+    } else {
+        let paths = options.clone()
+        paths.read0 = true
+        let walker = bff.walk.open(paths)?
+        let result = try filter_fd(walker.fd, text, paths)
+        std.os.close_quiet(std.os.from_raw(walker.fd))
+        walker.close()
+        result?
+    }
+    if found { 0 } else { NO_MATCH }
+}
+
+priv fn filter_fd(fd: i32, text: [u8], options: bff.cli.Options) -> bool needs { std.os.Libc, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.os.from_raw(fd)
+    let found = try bff.filter.stream(input.borrow(), text, options)
+    let _ = std.os.into_raw(move input)
+    found?
+}
+
+priv fn filter_command(command: str, text: [u8], options: bff.cli.Options) -> bool needs { std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, std.sys.Threads, std.tasks.Tasks, terminal.TermWakeSys, terminal.TermWakeCtlSys, bff.child.Posix, bff.walk.Pipes } fails { std.sys.IoError } {
+    let runner = bff.child.Runner.open(bff.ui.shell_of(options), .None)
+    let (_, fd) = runner.start_reload(bff.child.Command { text: std.bytes.of_str(command), files: [] }, bff.child.Env.inherited())
+    let result: Result<bool, std.sys.IoError> = if fd is .Some(fd) { try filter_fd(fd, text, options) } else { .Ok(false) }
+    runner.close()
+    result?
+}
+
+/// The finder, reading what `$FZF_DEFAULT_COMMAND` or the walker lists if there is no input.
+priv fn find(move options: bff.cli.Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, terminal.TermWakeCtlSys, bff.child.Posix, bff.walk.Pipes } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    bff.child.ignore_stray_signals()
+    let channel = terminal.WakeChannel.open()
+    let command = std.sys.Env.var_non_empty("FZF_DEFAULT_COMMAND")
+    let answer = if !std.sys.Stdio.is_tty(0) {
+        bff.ui.run(options, .Input { fd: 0, owned: false }, channel, signals)
+    } else if command is .Some(text) {
+        bff.ui.run(options, .Command(text.clone()), channel, signals)
+    } else {
+        walk(options, channel, signals)
+    }
+    terminal.WakeChannel.close(move channel)
+    let _ = try signals.close()
+    if !answer.message.is_empty() { std.sys.Stdio.eprintln(answer.message) }
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(answer.output)?
+    answer.status
+}
+
+priv fn walk(move options: bff.cli.Options, channel: terminal.WakeChannel, signals: std.sys.SignalWatcher) -> bff.ui.Answer needs { std.sys.Env, std.sys.Fs, std.sys.Signals, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, terminal.TermWakeCtlSys, bff.child.Posix, bff.walk.Pipes } {
+    let paths = options.clone()
+    paths.read0 = true
+    match move (try bff.walk.open(paths)) {
+        .Ok(walker) => {
+            let answer = bff.ui.run(options, .Paths(walker.fd), channel, signals)
+            walker.close()
+            answer
+        },
+        .Err(e) => bff.ui.Answer { output: std.bytes.Bytes.new(), status: ERROR, message: "can't list files: ${e.path}" },
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.os.Libc, std.sys.ProcSys, std.sys.Threads, std.tasks.Tasks, terminal.TermWakeSys, terminal.TermWakeCtlSys, bff.child.Posix, bff.walk.Pipes } fails { bff.cli.Usage, std.sys.IoError } {
+    let options = bff.cli.load(std.os.args_bytes())?
+    if options.task is .Some(task) { return bff.shell.run(task)? }
+    if options.filter is .Some(text) { return filter(options, text)? }
+    if bff.ui.unsupported_option(options) is .Some(name) { fail bff.cli.Usage { message: "$name is not supported yet" } }
+    find(options)?
+}
+
+pub fn main() {
+    provide {
+        std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.sys.Threads.Live, std.sys.ProcSys, std.tasks.PoolTasks
+        terminal.TermWakeCtlSys, terminal.TermWakeSys, bff.child.Posix, bff.walk.Pipes
+    } {
+        let status = try { run()? } catch {
+            bff.cli.Usage { message } => {
+                std.sys.Stdio.eprintln(message)
+                ERROR
+            },
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("can't read or write $path")
+                ERROR
+            },
+        }
+        // Threads that still read or search must not hold up the end.
+        std.sys.Process.exit(status)
+    }
+}

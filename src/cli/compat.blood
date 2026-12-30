@@ -1,0 +1,61 @@
+/// What bff does with the parts of fzf it does not have. Nothing is dropped silently: an option
+/// here is either listed as having no effect, or refused.
+namespace bff.cli
+
+/// Accepted without effect, and why that is safe.
+priv const IGNORED: [(str, str); 6] = [
+    ("--tmux, --popup", "bff always runs in the current window"),
+    ("--no-winpty", "only concerns Windows"),
+    ("--proxy-script, --force-tty-in", "internal to fzf's --tmux"),
+    ("--ambidouble", "widths come from Unicode alone"),
+    ("FZF_TMUX, FZF_TMUX_OPTS", "for the shell scripts, as --tmux"),
+    ("FZF_API_KEY", "only concerns --listen"),
+]
+
+/// Refused with exit status 2.
+priv const REFUSED: [(str, str); 6] = [
+    ("--listen, --listen-unsafe", "no HTTP server"),
+    ("--preview2, actions of preview2", "no second preview; its other options have no effect alone"),
+    ("--fish, --nushell", "no scripts for these shells"),
+    ("--bench", "a tool for developing fzf"),
+    ("--profile-cpu, --profile-mem", "a tool for developing fzf"),
+    ("--profile-block, --profile-mutex", "a tool for developing fzf"),
+]
+
+/// Where bff answers differently on purpose.
+priv const DIFFERENCES: [str; 2] = [
+    "Enter waits for the search to finish, so the accepted line always matches the query.",
+    "Bytes that are not valid UTF-8 are printed unchanged, not as U+FFFD.",
+]
+
+priv fn not_supported(name: str) -> Usage { Usage { message: "$name is not supported yet (see bff --compat)" } }
+
+/// Reads the options above. False if the name is none of them.
+priv fn parse_unsupported(mut a: Arguments, name: str) -> bool fails { Usage } {
+    match name {
+        "--no-winpty" | "--no-listen" | "--no-listen-unsafe" => {},
+        "--proxy-script" => { let _ = a.text("proxy script required")? },
+        "--listen" | "--listen-unsafe" | "--fish" | "--nushell" | "--bench" => fail not_supported(name),
+        "--profile-cpu" | "--profile-mem" | "--profile-block" | "--profile-mutex" => fail not_supported(name),
+        _ => return false,
+    }
+    true
+}
+
+/// The text of `--compat`.
+pub fn compat_text() -> str {
+    let out = "bff reads every option, action, key and event of fzf $FZF_VERSION.\n\nNo effect:\n"
+    for (name, reason) in IGNORED { push_entry(mut out, name, reason) }
+    out.push("\nRefused with exit status 2:\n")
+    for (name, reason) in REFUSED { push_entry(mut out, name, reason) }
+    out.push("\nDifferent on purpose:\n")
+    for text in DIFFERENCES { out.push("  $text\n") }
+    out
+}
+
+priv fn push_entry(mut out: str, name: str, reason: str) {
+    out.push("  ")
+    out.push(name)
+    out.push(std.text.repeat(" ", 40 - name.len()))
+    out.push("$reason\n")
+}

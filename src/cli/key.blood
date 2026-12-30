@@ -1,0 +1,303 @@
+/// Keys and events that `--bind` and `--expect` can name.
+namespace bff.cli
+
+/// Keys that move, each of which can come with modifiers.
+@derive(Copy, Eq, Show)
+pub enum Motion { Up, Down, Left, Right, Home, End, Delete, PageUp, PageDown }
+
+@derive(Copy, Eq, Show)
+pub enum Key {
+    /// A printable character, space included.
+    Char(u32)
+    /// `alt-` and any character, upper and lower case apart.
+    Alt(u32)
+    /// `a` to `z`. Ctrl-I, Ctrl-M and Ctrl-H are `Tab`, `Enter` and `CtrlBackspace`.
+    Ctrl(u8)
+    /// `a` to `z`. `m` is Alt-Enter; `h` is `CtrlAltBackspace`.
+    CtrlAlt(u8)
+    Motion { motion: Motion, ctrl: bool, alt: bool, shift: bool }
+    /// F1 to F12.
+    Function(u8)
+    Enter
+    Tab
+    ShiftTab
+    Esc
+    Insert
+    Backspace
+    AltBackspace
+    CtrlBackspace
+    CtrlAltBackspace
+    CtrlSpace
+    CtrlSlash
+    CtrlBackslash
+    CtrlRightBracket
+    CtrlCaret
+    LeftClick
+    RightClick
+    ShiftLeftClick
+    ShiftRightClick
+    DoubleClick
+    ScrollUp
+    ScrollDown
+    ShiftScrollUp
+    ShiftScrollDown
+    PreviewScrollUp
+    PreviewScrollDown
+    Preview2ScrollUp
+    Preview2ScrollDown
+}
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    Start
+    Load
+    Change
+    Focus
+    Result
+    ResultFinal
+    Resize
+    One
+    Zero
+    Multi
+    BackwardEof
+    Jump
+    JumpCancel
+    ClickHeader
+    ClickFooter
+    Every { milliseconds: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Trigger { Key(Key), Event(Event) }
+
+/// A key of `--expect`, and how to print it.
+pub struct Expected { pub trigger: Trigger, pub name: str }
+
+pub struct Bind { pub trigger: Trigger, pub actions: Vec<Action> }
+
+/// The name for `$FZF_KEY`: the one fzf gives the key.
+pub fn Key.name(key: Key) -> str {
+    match key {
+        .Char(c) => if c == ' ' { "space" } else { std.text.from_scalar(c) },
+        .Alt(c) => "alt-${std.text.from_scalar(c)}",
+        .Ctrl(c) => "ctrl-${std.text.from_scalar(c.to_u32())}",
+        .CtrlAlt(c) => "ctrl-alt-${std.text.from_scalar(c.to_u32())}",
+        .Motion { motion, ctrl, alt, shift } => {
+            let name = if ctrl { "ctrl-" } else { "" }
+            if alt { name.push("alt-") }
+            if shift { name.push("shift-") }
+            name.push(motion.name())
+            name
+        },
+        .Function(n) => "f$n",
+        .Enter => "enter",
+        .Tab => "tab",
+        .ShiftTab => "shift-tab",
+        .Esc => "esc",
+        .Insert => "insert",
+        .Backspace => "backspace",
+        .AltBackspace => "alt-backspace",
+        .CtrlBackspace => "ctrl-backspace",
+        .CtrlAltBackspace => "ctrl-alt-backspace",
+        .CtrlSpace => "ctrl-space",
+        .CtrlSlash => "ctrl-/",
+        .CtrlBackslash => "ctrl-\\",
+        .CtrlRightBracket => "ctrl-]",
+        .CtrlCaret => "ctrl-^",
+        .LeftClick => "click",
+        .RightClick => "right-click",
+        .ShiftLeftClick => "shift-click",
+        .ShiftRightClick => "shift-right-click",
+        .DoubleClick => "double-click",
+        .ScrollUp => "scroll-up",
+        .ScrollDown => "scroll-down",
+        .ShiftScrollUp => "s-scroll-up",
+        .ShiftScrollDown => "s-scroll-down",
+        .PreviewScrollUp => "preview-scroll-up",
+        .PreviewScrollDown => "preview-scroll-down",
+        .Preview2ScrollUp => "preview2-scroll-up",
+        .Preview2ScrollDown => "preview2-scroll-down",
+    }
+}
+
+priv fn Motion.name(motion: Motion) -> str {
+    match motion {
+        .Up => "up",
+        .Down => "down",
+        .Left => "left",
+        .Right => "right",
+        .Home => "home",
+        .End => "end",
+        .Delete => "delete",
+        .PageUp => "page-up",
+        .PageDown => "page-down",
+    }
+}
+
+/// A character that `put` can insert.
+pub fn Trigger.is_printable(trigger: Trigger) -> bool {
+    trigger is .Key(.Char(c)) && c >= ' ' && !(c >= 0x7f && c < 0xa0)
+}
+
+priv fn parse_motion(name: str) -> Option<Motion> {
+    .Some(match name {
+        "up" => .Up,
+        "down" => .Down,
+        "left" => .Left,
+        "right" => .Right,
+        "home" => .Home,
+        "end" => .End,
+        "delete" => .Delete,
+        "page-up" => .PageUp,
+        "page-down" => .PageDown,
+        _ => return .None,
+    })
+}
+
+/// The modifiers fzf accepts before a motion, in either order for two of them.
+priv fn parse_modified_motion(name: str) -> Option<Key> {
+    let prefixes = [
+        ("ctrl-alt-shift-", true, true, true), ("ctrl-alt-", true, true, false), ("alt-ctrl-", true, true, false),
+        ("ctrl-shift-", true, false, true), ("shift-ctrl-", true, false, true), ("alt-shift-", false, true, true),
+        ("shift-alt-", false, true, true), ("ctrl-", true, false, false), ("alt-", false, true, false),
+        ("shift-", false, false, true),
+    ]
+    for (prefix, ctrl, alt, shift) in prefixes {
+        if name.starts_with(prefix) {
+            return .Some(.Motion { motion: parse_motion(name[prefix.len()..])?, ctrl, alt, shift })
+        }
+    }
+    .Some(.Motion { motion: parse_motion(name)?, ctrl: false, alt: false, shift: false })
+}
+
+priv fn parse_named_key(name: str) -> Option<Key> {
+    .Some(match name {
+        "enter" | "return" => .Enter,
+        "space" => .Char(' '),
+        "backspace" | "bspace" | "bs" => .Backspace,
+        "ctrl-space" => .CtrlSpace,
+        "ctrl-^" | "ctrl-6" => .CtrlCaret,
+        "ctrl-/" | "ctrl-_" => .CtrlSlash,
+        "ctrl-\\" => .CtrlBackslash,
+        "ctrl-]" => .CtrlRightBracket,
+        "alt-enter" | "alt-return" => .CtrlAlt('m'),
+        "alt-space" => .Alt(' '),
+        "alt-bs" | "alt-bspace" | "alt-backspace" => .AltBackspace,
+        "ctrl-bs" | "ctrl-bspace" | "ctrl-backspace" => .CtrlBackspace,
+        "ctrl-alt-bs" | "ctrl-alt-bspace" | "ctrl-alt-backspace" => .CtrlAltBackspace,
+        "tab" => .Tab,
+        "btab" | "shift-tab" => .ShiftTab,
+        "esc" => .Esc,
+        "insert" => .Insert,
+        "del" => return parse_modified_motion("delete"),
+        "pgup" => return parse_modified_motion("page-up"),
+        "pgdn" => return parse_modified_motion("page-down"),
+        "left-click" => .LeftClick,
+        "right-click" => .RightClick,
+        "shift-left-click" => .ShiftLeftClick,
+        "shift-right-click" => .ShiftRightClick,
+        "double-click" => .DoubleClick,
+        "scroll-up" => .ScrollUp,
+        "scroll-down" => .ScrollDown,
+        "shift-scroll-up" => .ShiftScrollUp,
+        "shift-scroll-down" => .ShiftScrollDown,
+        "preview-scroll-up" => .PreviewScrollUp,
+        "preview-scroll-down" => .PreviewScrollDown,
+        "preview2-scroll-up" => .Preview2ScrollUp,
+        "preview2-scroll-down" => .Preview2ScrollDown,
+        "f10" => .Function(10),
+        "f11" => .Function(11),
+        "f12" => .Function(12),
+        _ => return parse_modified_motion(name),
+    })
+}
+
+priv fn parse_event(name: str) -> Option<Event> {
+    .Some(match name {
+        "start" => .Start,
+        "load" => .Load,
+        "change" => .Change,
+        "focus" => .Focus,
+        "result" => .Result,
+        "result-final" => .ResultFinal,
+        "resize" => .Resize,
+        "one" => .One,
+        "zero" => .Zero,
+        "multi" => .Multi,
+        "backward-eof" => .BackwardEof,
+        "jump" => .Jump,
+        "jump-cancel" => .JumpCancel,
+        "click-header" => .ClickHeader,
+        "click-footer" => .ClickFooter,
+        _ => return .None,
+    })
+}
+
+/// `every(SECONDS)`, at least 10 ms.
+priv fn parse_every(seconds: str) -> Event fails { Usage } {
+    let value = std.num.parse_f64(seconds.trim()) catch { std.Malformed { .. } => 0.0 }
+    if !value.is_finite() || value <= 0.0 { fail bad("every() requires a positive number of seconds") }
+    let milliseconds = ((if value < 0.01 { 0.01 } else { value }) * 1000.0).round()
+    if milliseconds > 2147483647.0 { fail bad("every() interval is too large") }
+    .Every(milliseconds.to_u32())
+}
+
+/// Keys whose last character says which they are.
+priv fn parse_lettered_key(name: str, lower: str) -> Option<Key> {
+    let is_letter = lower.byte(lower.len() - 1) >= 'a' && lower.byte(lower.len() - 1) <= 'z'
+    if name.len() == 10 && lower.starts_with("ctrl-alt-") && is_letter {
+        let c = lower.byte(9)
+        return .Some(if c == 'h' { .CtrlAltBackspace } else { .CtrlAlt(c) })
+    }
+    if name.len() == 6 && lower.starts_with("ctrl-") && is_letter {
+        return .Some(match lower.byte(5) {
+            'h' => .CtrlBackspace,
+            'i' => .Tab,
+            'm' => .Enter,
+            c => .Ctrl(c),
+        })
+    }
+    let scalars = bff.text.decode(name)
+    if scalars.len() == 5 && lower.starts_with("alt-") { return .Some(.Alt(unmasked(scalars[4]))) }
+    if name.len() == 2 && lower.byte(0) == 'f' && name.byte(1) >= '1' && name.byte(1) <= '9' { return .Some(.Function(name.byte(1) - '0')) }
+    if scalars.len() == 1 { return .Some(.Char(unmasked(scalars[0]))) }
+    .None
+}
+
+/// The name of one key or event.
+priv fn parse_trigger(name: str) -> Trigger fails { Usage } {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.starts_with("every(") && lower.ends_with(")") { return .Event(parse_every(name[6..name.len() - 1])?) }
+    if parse_named_key(lower) is .Some(key) { return .Key(key) }
+    if parse_event(lower) is .Some(event) { return .Event(event) }
+    if parse_lettered_key(name, lower) is .Some(key) { return .Key(key) }
+    fail Usage { message: "unsupported key: $name" }
+}
+
+/// `a,b,ctrl-c`. A comma as a key is written as an extra comma. `message` is for an empty list.
+priv fn parse_triggers(text: str, message: str) -> Vec<Expected> fails { Usage } {
+    if text.is_empty() { fail bad(message) }
+    let masked = mask_alt_comma(text)
+    let names = masked.split(",")
+    if masked == "," || masked.starts_with(",,") || masked.ends_with(",,") || masked.contains(",,,") { names.push(",") }
+    let out: Vec<Expected> = []
+    for name in names {
+        if name.is_empty() { continue }
+        let trigger = parse_trigger(name)?
+        out.push(Expected { trigger, name: name.replace(std.text.from_scalar(MASKED_COMMA), ",") })
+    }
+    out
+}
+
+/// Replaces the comma of `alt-,`, which separates nothing.
+priv fn mask_alt_comma(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    while (try std.text.find_fold_from(text, "alt-,", from)) is .Ok(at) {
+        out.push(text[from..at + 4])
+        out.push(std.text.from_scalar(MASKED_COMMA))
+        from = at + 5
+    }
+    out.push(text[from..])
+    out
+}

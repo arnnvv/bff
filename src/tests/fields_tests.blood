@@ -1,0 +1,54 @@
+/// The tables of fzf's src/tokenizer_test.go, and `--with-nth` templates.
+namespace bff.fields
+
+/// The fields as `start:text`, in brackets.
+priv fn outline(fields: [Field]) -> str {
+    std.text.join(["[${f.start}:${bff.text.encode(f.text)}]" for f in fields], "")
+}
+
+priv fn split_text(text: str, delimiter: str) -> str { outline(split(text, Delimiter.parse(delimiter))) }
+
+test "splitting" {
+    let text = "  abc: \n\t def:  ghi  "
+    assert outline(split(text, .Blank)) == "[2:abc: \n\t ][10:def:  ][16:ghi  ]"
+    assert split_text(text, ":") == "[0:  abc:][6: \n\t def:][14:  ghi  ]"
+    assert split_text(text, "\\s+") == "[0:  ][2:abc: \n\t ][10:def:  ][16:ghi  ]"
+    assert split_text("a,b,", ",") == "[0:a,][2:b,][4:]"
+    assert split_text("a1b2", "[0-9]") == "[0:a1][2:b2]"
+    // Not a valid expression, so plain text.
+    assert split_text("a[b", "[") == "[0:a[][2:b]"
+    assert split_text("a\tb", "\\t") == "[0:a\t][2:b]"
+}
+
+test "ranges" {
+    assert parse_ranges("..") == .Some([Range { first: 1, last: -1 }])
+    assert parse_ranges("3..") == .Some([Range { first: 3, last: -1 }])
+    assert parse_ranges("3..5,-3..-5") == .Some([Range { first: 3, last: 5 }, Range { first: -3, last: -5 }])
+    assert parse_ranges("3") == .Some([Range { first: 3, last: 3 }])
+    for wrong in ["1..3..5", "-3..3", "0", "0..2", "", "1,", "x"] { assert parse_ranges(wrong) is .None }
+}
+
+priv fn select_text(text: str, delimiter: Delimiter, ranges: str) -> str {
+    outline(select(split(text, delimiter), parse_ranges(ranges) ?? []))
+}
+
+test "selecting" {
+    let text = "  abc:  def:  ghi:  jkl"
+    assert select_text(text, .Blank, "1..2,3,2..,1") == "[2:abc:  def:  ][14:ghi:  ][8:def:  ghi:  jkl][2:abc:  ]"
+    assert select_text(text, Delimiter.parse(":"), "1..2,3,2..,1")
+        == "[0:  abc:  def:][12:  ghi:][6:  def:  ghi:  jkl][0:  abc:]"
+    assert select_text("", .Blank, "1") == "[0:]"
+}
+
+priv fn render(template: str, line: str) -> Option<str> {
+    let parsed: Template = Template.parse(template)?
+    .Some(bff.text.encode(parsed.render(line, Delimiter.parse(","), 7)))
+}
+
+test "templates" {
+    assert render("2,1", "a,b,c") == .Some("b,a,")
+    assert render("{2}-{1..2} {n}!", "a,b,c") == .Some("b-a,b 7!")
+    assert render("<{0}>", "a,b") == .Some("<>")
+    assert render("{x}", "a") is .None
+    assert render("0", "a") is .None
+}

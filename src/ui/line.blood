@@ -1,0 +1,218 @@
+/// Draws one row of an item, header or label: cut to fit, scrolled to its matches, and coloured.
+namespace bff.ui
+
+/// Text with a colour of its own, from ANSI codes.
+@derive(Copy, Eq, Show)
+pub struct Span { pub range: Range, pub pen: Pen }
+
+/// A text and what is special about its parts. Ranges are in order and do not overlap.
+pub struct Styled {
+    pub text: Vec<u8>
+    pub spans: Vec<Span>
+    pub matches: Vec<Range>
+    /// The fields that `--nth` searches, if they are to look different.
+    pub fields: Vec<Range>
+}
+
+pub fn Styled.plain(move text: Vec<u8>) -> Styled { Styled { text, spans: [], matches: [], fields: [] } }
+
+/// The pens for the parts of an item.
+@derive(Copy)
+pub struct Ink {
+    pub base: Pen
+    pub matched: Pen
+    /// Goes under matches whatever else is there.
+    pub match_bg: bff.cli.Color = .Unset
+    /// For the fields that are searched.
+    pub field: Pen
+    /// What a line that does not match gets on top, in raw mode.
+    pub faded: Option<bff.cli.Style> = .None
+    pub colored: bool = true
+}
+
+pub fn Ink.plain(pen: Pen) -> Ink { Ink { base: pen, matched: pen, field: pen } }
+
+priv fn covering(ranges: [Range], at: u64) -> bool {
+    loop (low: u64 = 0, high: u64 = ranges.len) {
+        if low == high { break low > 0 && at < ranges[low - 1].to }
+        let middle = (low + high) / 2
+        if ranges[middle].from <= at { continue(middle + 1, high) } else { continue(low, middle) }
+    }
+}
+
+priv fn span_at(spans: [Span], at: u64) -> Option<Pen> {
+    loop (low: u64 = 0, high: u64 = spans.len) {
+        if low == high {
+            break if low > 0 && at < spans[low - 1].range.to { .Some(spans[low - 1].pen) } else { .None }
+        }
+        let middle = (low + high) / 2
+        if spans[middle].range.from <= at { continue(middle + 1, high) } else { continue(low, middle) }
+    }
+}
+
+/// Text that has its own colours, in a place whose pen is `under`.
+priv fn Ink.own(ink: Ink, own: Pen, under: Pen) -> Pen {
+    if !ink.colored { return Pen { attributes: merge_attributes(own.attributes, under.attributes), ..under } }
+    if under.attributes & bff.cli.ATTR_STRIP != 0 { return under }
+    Pen {
+        fg: if own.fg is .Default { ink.base.fg } else { own.fg }
+        bg: if own.bg is .Default { ink.base.bg } else { own.bg }
+        line: own.line
+        attributes: merge_attributes(own.attributes, under.attributes)
+    }
+}
+
+priv fn Ink.fade(ink: Ink, pen: Pen) -> Pen { if ink.faded is .Some(style) { pen.styled(style) } else { pen } }
+
+priv fn Ink.over_match(ink: Ink, own: Option<Pen>, in_field: bool) -> Pen {
+    let under = if in_field { ink.field } else { ink.base }
+    let pen = under.merge(ink.matched)
+    let .Some(own) = own else { return pen }
+    let mixed = ink.own(own, ink.matched)
+    if pen.fg is .Default && mixed.has_background() {
+        return if in_field { mixed.with(ink.field.attributes) } else { mixed }
+    }
+    Pen {
+        fg: if pen.fg is .Default { mixed.fg } else { pen.fg }
+        bg: if pen.bg is .Default { mixed.bg } else { pen.bg }
+        line: mixed.line
+        attributes: merge_attributes(mixed.attributes, pen.attributes)
+    }
+}
+
+pub fn Ink.at(ink: Ink, s: Styled, at: u64) -> Pen {
+    let own = span_at(s.spans, at)
+    let in_field = covering(s.fields, at)
+    if covering(s.matches, at) {
+        let pen = if s.spans.is_empty() && s.fields.is_empty() { ink.matched } else { ink.over_match(own, in_field) }
+        return pen.on(ink.match_bg)
+    }
+    let under = ink.fade(if in_field { ink.field } else { ink.base })
+    if own is .Some(pen) { ink.own(pen, under) } else { under }
+}
+
+/// How rows that are too long are cut.
+pub struct Cutting {
+    pub ellipsis: Vec<u8>
+    pub scroll: bool
+    /// Characters to show after the last match.
+    pub scroll_margin: u64
+    pub keep_right: bool
+    /// The row was wrapped, so it is never cut.
+    pub wrapped: bool
+    pub tabstop: u64
+}
+
+/// The part of a text to show, and whether an ellipsis stands for what is left out on each side.
+@derive(Copy, Eq, Show)
+pub struct Shown { pub range: Range, pub left: bool, pub right: bool }
+
+/// Which of the independently cut parts of a row this is.
+@derive(Copy, Eq)
+pub enum Piece { Left, Middle, Right }
+
+/// `last_match` is where the last match in the row ends.
+pub fn Cutting.show(c: Cutting, text: [u8], range: Range, piece: Piece, last_match: Option<u64>, width: u64, column: u64) -> Shown {
+    let dots = std.num.min(bff.ansi.width(c.ellipsis, 0, c.tabstop), width)
+    // The frozen parts leave room for the ellipsis of the middle.
+    let room = if piece is .Middle { width } else { width - dots }
+    let whole = Shown { range, left: false, right: false }
+    if c.wrapped || fit(text, range, column, c.tabstop, room).cut is .None { return whole }
+    if !c.scroll || piece is .Left { return c.show_head(text, range, width - dots) }
+    if piece is .Right || (c.keep_right && last_match is .None) {
+        return .{ range: .{ from: cut_left(text, range, c.tabstop, width - dots), to: range.to }, left: true, right: false }
+    }
+    let margin = std.num.min(std.num.max(width / 2, dots) - dots, c.scroll_margin)
+    let end = skip(text, std.num.clamp(last_match ?? range.from, range.from, range.to), range.to, margin)
+    if fit(text, .{ from: range.from, to: end }, 0, c.tabstop, width - dots).cut is .None { return c.show_head(text, range, width - dots) }
+    let right = fit(text, .{ from: end, to: range.to }, 0, c.tabstop, dots).cut is .Some(_)
+    let to = if right { end } else { range.to }
+    let taken = if right { dots * 2 } else { dots }
+    .{ range: .{ from: cut_left(text, .{ from: range.from, to }, c.tabstop, std.num.max(width, taken) - taken), to }, left: true, right }
+}
+
+priv fn Cutting.show_head(c: Cutting, text: [u8], range: Range, limit: u64) -> Shown {
+    .{ range: .{ from: range.from, to: fit(text, range, 0, c.tabstop, limit).cut ?? range.to }, left: false, right: true }
+}
+
+/// Draws a range of `s` with its colours. `column` is where it starts in the text, for tabs.
+pub fn Area.print_styled(mut a: Area, mut g: Grid, s: Styled, range: Range, ink: Ink, column: u64, tabstop: u64) {
+    loop (at: u64 = range.from, column: u64 = column) {
+        if at >= range.to || a.column >= a.width { break }
+        let next = bff.ansi.cell_at(s.text, at, column, tabstop)
+        a.print_cell(mut g, s.text, next, ink.at(s, at))
+        continue(next.end, column + next.width)
+    }
+}
+
+/// Draws the ellipsis with the pens of the characters it replaces, which begin at `at`.
+priv fn Area.print_ellipsis(mut a: Area, mut g: Grid, s: Styled, at: u64, ink: Ink, dots: [u8]) {
+    loop (dot: u64 = 0, under: u64 = at) {
+        if dot >= dots.len() { break }
+        let next = bff.ansi.cell_at(dots, dot, 0, 1)
+        a.print_cell(mut g, dots, next, if under < s.text.len() { ink.at(s, under) } else { ink.base })
+        continue(next.end, if under < s.text.len() { std.text.next_grapheme_bytes(s.text, under) } else { under })
+    }
+}
+
+/// Where the ellipsis on the left of `at` takes its pens from.
+priv fn before(text: [u8], at: u64, from: u64, count: u64) -> u64 {
+    loop (at: u64 = at, left: u64 = count) {
+        if at <= from || left == 0 { break at }
+        continue(std.text.prev_grapheme_bytes(text, at), left - 1)
+    }
+}
+
+/// The text of an ellipsis in at most `width` columns.
+priv fn Cutting.dots(c: Cutting, width: u64) -> [u8] from { c } {
+    c.ellipsis[0..fit(c.ellipsis, .{ from: 0, to: c.ellipsis.len() }, 0, c.tabstop, width).cut ?? c.ellipsis.len()]
+}
+
+/// Draws one part of a row and returns its width.
+priv fn Area.print_shown(mut a: Area, mut g: Grid, s: Styled, shown: Shown, row_from: u64, ink: Ink, c: Cutting, dots: [u8], column: u64) -> u64 {
+    let start = a.column
+    if shown.left {
+        a.print_ellipsis(mut g, s, before(s.text, shown.range.from, row_from, bff.text.decode(dots).len()), ink, dots)
+    }
+    let column = if shown.left { bff.ansi.width(dots, 0, c.tabstop) } else { column }
+    a.print_styled(mut g, s, shown.range, ink, column, c.tabstop)
+    if shown.right { a.print_ellipsis(mut g, s, shown.range.to, ink, dots) }
+    (a.column - start).to_u64()
+}
+
+/// Draws one row of an item in the next `room` columns and returns the width used. The text before
+/// `freeze.from` and from `freeze.to` on stays in place when the rest is scrolled.
+pub fn Area.print_row(mut a: Area, mut g: Grid, s: Styled, range: Range, freeze: Range, ink: Ink, c: Cutting, room: u64) -> u64 {
+    let width = a.width
+    // Even the ellipses may be too wide.
+    a.width = std.num.min(width, a.column + room.to_i64())
+    let last_match = last_match_in(s.matches, range)
+    let left_end = std.num.clamp(freeze.from, range.from, range.to)
+    let right_start = std.num.clamp(freeze.to, left_end, range.to)
+    let dots = c.dots(room)
+    let left = c.show(s.text, .{ from: range.from, to: left_end }, .Left, last_match, room, 0)
+    let left_width = a.print_shown(mut g, s, left, range.from, ink, c, dots, 0)
+    let rest = room - std.num.min(left_width, room)
+    let right = c.show(s.text, .{ from: right_start, to: range.to }, .Right, last_match, rest, 0)
+    let right_width = shown_width(s.text, right, dots, c.tabstop)
+    let middle_room = rest - std.num.min(right_width, rest)
+    let middle = c.show(s.text, .{ from: left_end, to: right_start }, .Middle, last_match, middle_room, left_width)
+    let middle_width = a.print_shown(mut g, s, middle, left_end, ink, c, c.dots(middle_room), left_width)
+    let right_drawn = a.print_shown(mut g, s, right, right_start, ink, c, dots, 0)
+    a.width = width
+    left_width + middle_width + right_drawn
+}
+
+priv fn shown_width(text: [u8], shown: Shown, dots: [u8], tabstop: u64) -> u64 {
+    let edge = bff.ansi.width(dots, 0, tabstop)
+    let inside = fit(text, shown.range, if shown.left { edge } else { 0 }, tabstop, std.u64.MAX).width
+    inside + if shown.left { edge } else { 0 } + if shown.right { edge } else { 0 }
+}
+
+priv fn last_match_in(matches: [Range], row: Range) -> Option<u64> {
+    loop (at: u64 = matches.len) {
+        if at == 0 || matches[at - 1].to <= row.from { break .None }
+        if matches[at - 1].from < row.to { break .Some(std.num.min(matches[at - 1].to, row.to)) }
+        continue(at - 1)
+    }
+}

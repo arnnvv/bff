@@ -1,0 +1,134 @@
+/// LZ4's block format. Positions fit in 16 bits because blocks have less than 64 KiB.
+namespace bff.store
+
+/// Bytes past the end that `unpack` may read from its input and write to its output.
+pub const SLACK: u64 = 32
+priv const SLOT_BITS: u64 = 13
+
+/// The table of recent positions, reused by one thread.
+pub struct Packer { priv slots: Vec<u16>, priv out: Vec<u8> }
+
+pub fn Packer.new() -> Packer { Packer { slots: [], out: [] } }
+
+@inline(always) @overflow(wrap)
+priv fn slot_of(bytes: u64) -> u64 { ((bytes << 24) * 889523592379) >> (64 - SLOT_BITS) }
+
+@overflow(wrap)
+priv fn push_length(mut out: Vec<u8>, length: u64) {
+    let left = length
+    while left >= 255 {
+        out.push(255)
+        left -= 255
+    }
+    out.push(left.to_u8())
+}
+
+@overflow(wrap)
+priv fn push_literals(mut out: Vec<u8>, literals: [u8], match_code: u64) {
+    let n = literals.len()
+    out.push(((std.num.min(n, 15) << 4) | match_code).to_u8())
+    if n >= 15 { push_length(mut out, n - 15) }
+    out.push_bytes(literals)
+}
+
+/// How many bytes from `a` and `b` on are equal, from the fourth on, leaving 16 at the end alone.
+@inline(always) @overflow(wrap)
+priv fn common_length(src: [u8], a: u64, b: u64) -> u64 {
+    let length: u64 = 4
+    while a + length + 16 <= src.len() {
+        let difference = std.bytes.load_u64_le(src, a + length) ^ std.bytes.load_u64_le(src, b + length)
+        if difference != 0 { return length + (difference.trailing_zeros() >> 3) }
+        length += 8
+    }
+    length
+}
+
+/// The packed form of `src`, which has at most 65,535 bytes, with `SLACK` bytes after it.
+@overflow(wrap)
+pub fn Packer.pack(mut p: Packer, src: [u8]) -> [u8] from { p } {
+    if p.slots.is_empty() { p.slots = Vec.filled(1u64 << SLOT_BITS, 0u16) }
+    for x in mut p.slots { x = 0 }
+    p.out.clear()
+    let unwritten: u64 = 0
+    let at: u64 = 1
+    let misses: u64 = 0
+    while at + 16 <= src.len() {
+        let here = std.bytes.load_u64_le(src, at)
+        let slot = slot_of(here)
+        let earlier = p.slots[slot].to_u64()
+        p.slots[slot] = at.to_u16()
+        if (std.bytes.load_u64_le(src, earlier) ^ here) & 0xffff_ffff != 0 {
+            // Skip faster and faster through text that doesn't pack.
+            misses += 1
+            at += 1 + (misses >> 6)
+            continue
+        }
+        misses = 0
+        while at > unwritten && earlier > 0 && src[at - 1] == src[earlier - 1] {
+            at -= 1
+            earlier -= 1
+        }
+        let length = common_length(src, at, earlier)
+        push_literals(mut p.out, src[unwritten..at], std.num.min(length - 4, 15))
+        let distance = at - earlier
+        p.out.push((distance & 255).to_u8())
+        p.out.push((distance >> 8).to_u8())
+        if length >= 19 { push_length(mut p.out, length - 19) }
+        at += length
+        unwritten = at
+        if at + 16 <= src.len() { p.slots[slot_of(std.bytes.load_u64_le(src, at - 2))] = (at - 2).to_u16() }
+    }
+    push_literals(mut p.out, src[unwritten..], 0)
+    p.out.resize_u8(p.out.len() + SLACK, 0)
+    p.out.view_of()
+}
+
+@inline(always) @overflow(wrap)
+priv fn read_length(src: [u8], mut at: u64) -> u64 {
+    let length: u64 = 15
+    loop {
+        let byte = src[at].to_u64()
+        at += 1
+        length += byte
+        if byte != 255 { return length }
+    }
+}
+
+/// Unpacks what `pack` returned into `dst`, which needs `SLACK` spare bytes.
+@overflow(wrap)
+pub fn unpack(src: [u8], mut dst: [u8]) {
+    let end = src.len() - SLACK
+    let from: u64 = 0
+    let to: u64 = 0
+    loop {
+        let token = src[from].to_u64()
+        from += 1
+        let literals = token >> 4
+        if literals == 15 { literals = read_length(src, mut from) }
+        let k: u64 = 0
+        loop {
+            std.simd.u8x16.store(std.simd.u8x16.load(src, from + k), mut dst, to + k)
+            k += 16
+            if k >= literals { break }
+        }
+        from += literals
+        to += literals
+        if from >= end { return }
+        let distance = src[from].to_u64() | (src[from + 1].to_u64() << 8)
+        from += 2
+        let length = token & 15
+        if length == 15 { length = read_length(src, mut from) }
+        length += 4
+        if distance >= 16 {
+            k = 0
+            loop {
+                std.simd.u8x16.store(std.simd.u8x16.load(dst, to - distance + k), mut dst, to + k)
+                k += 16
+                if k >= length { break }
+            }
+        } else {
+            for k in 0..length { dst[to + k] = dst[to - distance + k] }
+        }
+        to += length
+    }
+}

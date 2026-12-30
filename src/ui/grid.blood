@@ -1,0 +1,219 @@
+/// The screen as cells, the areas that draw on it, and the one place that turns a changed screen
+/// into terminal output.
+namespace bff.ui
+
+/// The colours and attributes of a piece of text. A colour left `Unset` keeps what is under it
+/// when merged; `attributes` are the `ATTR_*` bits of `bff.cli`.
+@derive(Copy, Eq, Show)
+pub struct Pen {
+    pub fg: bff.cli.Color = .Default
+    pub bg: bff.cli.Color = .Default
+    pub line: bff.cli.Color = .Default
+    pub attributes: u16 = 0
+}
+
+pub const PLAIN: Pen = Pen { fg: .Default, bg: .Default, line: .Default, attributes: 0 }
+
+/// `glyph` holds the UTF-8 bytes of a character, first byte lowest. One longer than 8 bytes is kept
+/// in the grid's pool: `POOLED` and its index. `style` is the width in the lowest byte, 0 for the right half of
+/// a wide character, and above it the number of the pen. Small, so that a whole screen is compared at once.
+@derive(Copy, Eq)
+pub struct Cell { priv glyph: u64, priv style: u64 }
+
+pub fn Cell.width(c: Cell) -> u64 { c.style & 0xff }
+
+// 0xff never starts a UTF-8 character.
+priv const POOLED: u64 = 0xff
+/// The plain pen has number 0.
+priv const BLANK: Cell = Cell { glyph: 0x20, style: 1 }
+
+/// Gives each pen a number.
+priv struct Pens {
+    priv pens: Vec<Pen>
+    /// Numbers of pens by hash, one more than they are; 0 is free. The size is a power of two.
+    priv slots: Vec<u32>
+    /// The pen asked for last, since cells come in runs.
+    priv last: Pen
+    priv last_number: u64
+}
+
+priv fn Pens.new() -> Pens {
+    let p = Pens { pens: [], slots: Vec.filled(64, 0u32), last: PLAIN, last_number: 0 }
+    let _ = p.number(PLAIN)
+    p
+}
+
+priv fn code_of(c: bff.cli.Color) -> u64 {
+    match c {
+        .Unset => 1,
+        .Default => 2,
+        .Index(index) => index.to_u64() << 8 | 3,
+        .Rgb { red, green, blue } => red.to_u64() << 24 | green.to_u64() << 16 | blue.to_u64() << 8 | 4,
+    }
+}
+
+@overflow(wrap)
+priv fn hash_of(p: Pen) -> u64 {
+    let h = (code_of(p.fg) * 0x9e37_79b9_7f4a_7c15) ^ (code_of(p.bg) * 0xc2b2_ae3d_27d4_eb4f) ^ (code_of(p.line) * 0x1656_67b1_9e37_79f9) ^ (p.attributes.to_u64() * 0x27d4_eb2f_1656_67c5)
+    h ^ (h >> 29)
+}
+
+priv fn Pens.place(mut p: Pens, pen: Pen) -> u64 {
+    let mask = p.slots.len() - 1
+    loop (at: u64 = hash_of(pen) & mask) {
+        let n = p.slots[at].to_u64()
+        if n == 0 || p.pens[n - 1] == pen { break at }
+        continue((at + 1) & mask)
+    }
+}
+
+priv fn Pens.number(mut p: Pens, pen: Pen) -> u64 {
+    if pen == p.last && !p.pens.is_empty() { return p.last_number }
+    let at = p.place(pen)
+    if p.slots[at] == 0 {
+        p.pens.push(pen)
+        if p.pens.len() * 2 > p.slots.len() {
+            p.slots = Vec.filled(p.slots.len() * 2, 0u32)
+            for i in 0..p.pens.len() { let free = p.place(p.pens[i]); p.slots[free] = (i + 1).to_u32() }
+            at = p.place(pen)
+        }
+        p.slots[at] = p.pens.len().to_u32()
+    }
+    p.last = pen
+    p.last_number = p.slots[at].to_u64() - 1
+    p.last_number
+}
+
+pub struct Grid {
+    pub columns: u64
+    pub rows: u64
+    priv cells: Vec<Cell>
+    priv pool: Vec<Vec<u8>>
+    priv pens: Pens
+    /// Where the cursor is shown, if it is.
+    pub cursor: Option<(u64, u64)>
+}
+
+pub fn Grid.new(columns: u64, rows: u64) -> Grid {
+    Grid { columns, rows, cells: Vec.filled(columns * rows, BLANK), pool: [], pens: Pens.new(), cursor: .None }
+}
+
+/// Only pictures made of characters have more pens than this in a few frames.
+priv const MOST_PENS: u64 = 8192
+
+/// Makes a blank grid of `g` to follow `before`, whose pens it takes over. So equal numbers mean equal pens in
+/// both. False if there were too many, and the numbers start again.
+fn Grid.follow(mut g: Grid, mut before: Grid, columns: u64, rows: u64) -> bool {
+    std.mem.swap(mut g.pens, mut before.pens)
+    g.pool.clear()
+    g.cursor = .None
+    if g.columns == columns && g.rows == rows {
+        for i in 0..g.cells.len() { g.cells[i] = BLANK }
+    } else {
+        g.cells = Vec.filled(columns * rows, BLANK)
+        g.columns = columns
+        g.rows = rows
+    }
+    if g.pens.pens.len() <= MOST_PENS { return true }
+    g.pens = Pens.new()
+    false
+}
+
+/// Makes the grid look like another one of its size with the same pens.
+fn Grid.repeat(mut g: Grid, other: Grid) {
+    for i in 0..g.cells.len() { g.cells[i] = other.cells[i] }
+    g.pool = other.pool.clone()
+    g.cursor = other.cursor
+}
+
+fn Grid.pen_of(g: Grid, cell: Cell) -> Pen { g.pens.pens[cell.style >> 8] }
+
+priv fn Grid.pack(mut g: Grid, text: [u8]) -> u64 {
+    if text.len() > 8 {
+        g.pool.push(text.to_vec())
+        return POOLED | (g.pool.len() - 1) << 8
+    }
+    loop (at: u64 = 0, glyph: u64 = 0) {
+        if at == text.len() { break glyph }
+        continue(at + 1, glyph | text[at].to_u64() << (at * 8))
+    }
+}
+
+@inline(always)
+fn Grid.same(a: Grid, x: Cell, b: Grid, y: Cell) -> bool {
+    if x.glyph & 0xff != POOLED || y.glyph & 0xff != POOLED { return x == y }
+    x.style == y.style && a.pool[x.glyph >> 8] == b.pool[y.glyph >> 8]
+}
+
+/// A blank with the pen of another cell.
+priv fn Cell.blanked(c: Cell) -> Cell { Cell { glyph: 0x20, style: c.style & ~0xffu64 | 1 } }
+
+/// Overwriting one half of a wide character blanks the other.
+priv fn Grid.split(mut g: Grid, at: u64) {
+    let width = g.cells[at].width()
+    if width == 1 { return }
+    if width == 0 && at % g.columns > 0 { g.cells[at - 1] = g.cells[at - 1].blanked() }
+    if width == 2 && at % g.columns + 1 < g.columns { g.cells[at + 1] = g.cells[at + 1].blanked() }
+}
+
+/// Puts one character of `width` 1 or 2 at a place that may be off the screen.
+pub fn Grid.put(mut g: Grid, row: i64, column: i64, text: [u8], width: u64, pen: Pen) {
+    if row < 0 || column < 0 || row >= g.rows.to_i64() || column >= g.columns.to_i64() { return }
+    let at = row.to_u64() * g.columns + column.to_u64()
+    let style = g.pens.number(pen) << 8
+    g.split(at)
+    if width < 2 {
+        let glyph = g.pack(text)
+        g.cells[at] = Cell { glyph, style: style | 1 }
+        return
+    }
+    if column + 1 == g.columns.to_i64() {
+        g.cells[at] = Cell { glyph: 0x20, style: style | 1 }
+        return
+    }
+    g.split(at + 1)
+    let glyph = g.pack(text)
+    g.cells[at] = Cell { glyph, style: style | 2 }
+    g.cells[at + 1] = Cell { glyph: 0, style }
+}
+
+/// Puts `count` spaces next to each other, as far as they are on the screen.
+pub fn Grid.fill(mut g: Grid, row: i64, column: i64, count: i64, pen: Pen) {
+    if row < 0 || row >= g.rows.to_i64() { return }
+    let from = std.num.max(column, 0)
+    let to = std.num.min(column + count, g.columns.to_i64())
+    if from >= to { return }
+    let start = row.to_u64() * g.columns
+    let blank = Cell { glyph: 0x20, style: g.pens.number(pen) << 8 | 1 }
+    g.split(start + from.to_u64())
+    g.split(start + to.to_u64() - 1)
+    for i in start + from.to_u64()..start + to.to_u64() { g.cells[i] = blank }
+}
+
+/// One row as text without trailing blanks, for tests.
+pub fn Grid.row_text(g: Grid, row: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for column in 0..g.columns { g.push_glyph(mut out, g.cells[row * g.columns + column]) }
+    std.text.trim_end(std.text.from_utf8_lossy(out.view_of()))
+}
+
+fn Grid.push_glyph(g: Grid, mut out: std.bytes.Bytes, cell: Cell) {
+    if cell.width() == 0 { return }
+    if cell.glyph & 0xff == POOLED {
+        out.push_bytes(g.pool[cell.glyph >> 8])
+        return
+    }
+    loop (rest: u64 = cell.glyph) {
+        if rest == 0 { break }
+        out.push_byte((rest & 0xff).to_u8())
+        continue(rest >> 8)
+    }
+}
+
+/// The column from which a row is blank in the terminal's own colours.
+fn Grid.blank_from(g: Grid, row: u64) -> u64 {
+    loop (end: u64 = g.columns) {
+        if end == 0 || g.cells[row * g.columns + end - 1] != BLANK { break end }
+        continue(end - 1)
+    }
+}

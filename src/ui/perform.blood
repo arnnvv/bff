@@ -1,0 +1,567 @@
+/// Performing what is bound to keys and events.
+namespace bff.ui
+
+/// Focus bindings that move the focus again are followed this often.
+priv const MAX_FOCUS_ROUNDS: u64 = 100
+
+/// A reload to start when the binding has ended.
+pub struct Reload { pub command: bff.child.Command, pub sync: bool }
+
+/// What a binding changed is told by comparing with this.
+priv struct Before { priv query: Vec<u32>, priv selections: u64 }
+
+fn App.before(a: App) -> Before { Before { query: a.s.editor.text.clone(), selections: a.s.selections } }
+
+pub fn App.is_blocked(a: App) -> bool { a.blocked_at > 0 || a.s.track_blocked }
+
+/// Does what a key is bound to.
+pub fn App.press(mut a: App, key: bff.cli.Key) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    a.last_key = .Some(key)
+    a.s.problem = .None
+    a.active_at = std.perf.now_ns()
+    if !a.is_blocked() && a.expected(key) is .Some(name) {
+        a.pressed = name
+        a.accept()
+        return
+    }
+    if !(a.s.jumping is .Off) {
+        a.jump(key)
+        return
+    }
+    let before = a.before()
+    if a.actions(.Key(key)) is .Some(actions) {
+        a.run(actions, .Some(key))
+    } else if key is .Char(_) {
+        a.run([.PutKey], .Some(key))
+    }
+    a.finish(before)
+}
+
+fn App.expected(a: App, key: bff.cli.Key) -> Option<str> {
+    for expected in a.s.o.expect { if expected.trigger == .Key(key) { return .Some(expected.name.clone()) } }
+    .None
+}
+
+fn App.actions(a: App, trigger: bff.cli.Trigger) -> Option<Vec<bff.cli.Action>> {
+    if a.s.o.actions_for(trigger) is .Some(actions) { .Some(actions.to_owned()) } else { .None }
+}
+
+/// Text from the terminal's paste, as if typed.
+pub fn App.paste(mut a: App, bytes: [u8]) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    a.active_at = std.perf.now_ns()
+    if a.is_blocked() || a.s.o.no_input { return }
+    let before = a.before()
+    let text = bff.text.decode(bytes)
+    text.retain({ c => c >= 32 && c != 127 })
+    a.s.editor.insert(text)
+    a.s.search = .None
+    a.finish(before)
+}
+
+/// Does what an event is bound to.
+pub fn App.raise(mut a: App, event: bff.cli.Event) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    let .Some(actions) = a.actions(.Event(event)) else { return }
+    let before = a.before()
+    a.run(actions, .None)
+    a.finish(before)
+}
+
+pub fn App.trigger(mut a: App, trigger: bff.cli.Trigger) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    match trigger { .Key(key) => a.press(key), .Event(event) => a.raise(event) }
+}
+
+fn App.jump(mut a: App, key: bff.cli.Key) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    let jumping = a.s.jumping
+    a.s.jumping = .Off
+    if key is .Char(c) {
+        let labels = bff.text.decode(std.bytes.of_str(a.s.o.jump_labels))
+        if labels.find_index({ label => label == c }) is .Some(i) && i < a.s.list_rows() && a.s.offset + i < a.s.count() {
+            a.s.cursor = a.s.offset + i
+            if jumping is .Accept { a.accept() } else { a.raise(.Jump) }
+            return
+        }
+    }
+    a.raise(.JumpCancel)
+}
+
+/// Performs actions in turn. `key` is the pressed one, if any.
+pub fn App.run(mut a: App, move actions: Vec<bff.cli.Action>, key: Option<bff.cli.Key>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    for i in 0..actions.len() {
+        if a.outcome is .Some(_) { return }
+        let was_blocked = a.blocked_at > 0
+        if actions[i] is .Wait && !was_blocked { a.start_waiting() } else { a.perform_or_drop(actions[i], key) }
+        if !was_blocked && a.blocked_at > 0 {
+            for later in actions.view_of()[i + 1..] { a.pending.push(later.clone()) }
+            break
+        }
+    }
+    a.follow_focus()
+}
+
+/// Blocks further actions until the list is final, if it isn't yet.
+fn App.start_waiting(mut a: App) needs { std.os.Libc, std.sys.ProcSys, terminal.TermWakeSys, bff.child.Posix } {
+    a.submit()
+    a.refresh(.Now)
+    if a.new_reload is .None && a.is_finished() { return }
+    a.blocked_at = std.perf.now_ns()
+}
+
+fn App.stop_waiting(mut a: App) {
+    a.blocked_at = 0
+    a.s.waiting = false
+}
+
+/// Goes on with the actions after `wait` when the list is final.
+pub fn App.resume(mut a: App) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    if a.blocked_at == 0 || !a.is_finished() { return }
+    a.stop_waiting()
+    let before = a.before()
+    a.run(std.mem.take(mut a.pending), .None)
+    a.finish(before)
+}
+
+fn App.perform_or_drop(mut a: App, action: bff.cli.Action, key: Option<bff.cli.Key>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    let untracks = action is .ToggleTrack | .ToggleTrackCurrent | .UntrackCurrent
+    if a.blocked_at > 0 || (a.s.track_blocked && !untracks) {
+        if !(action is .Abort | .Cancel) { return }
+        if a.blocked_at > 0 {
+            a.stop_waiting()
+            a.pending = []
+        } else {
+            a.stop_tracking()
+        }
+        return
+    }
+    if untracks { a.stop_tracking() }
+    if uses_result(action) { a.refresh(.Current) }
+    let text = a.s.editor.text.clone()
+    a.perform(action, key)
+    if !runs_command(action) { a.last_action = action_name(action) }
+    if a.s.editor.text != text {
+        if a.s.o.no_input { a.s.editor.restore(text) } else { a.s.search = .None }
+    }
+}
+
+/// These must not see the list of an older query.
+priv fn uses_result(action: bff.cli.Action) -> bool {
+    match action {
+        .Accept | .AcceptNonEmpty | .AcceptOrPrintQuery | .Become(_) | .Execute(_) | .ExecuteSilent(_) | .Reload { .. }
+            | .Transform { background: false, .. } | .TransformField { background: false, .. } | .ReplaceQuery
+            | .Toggle | .ToggleIn | .ToggleOut | .ToggleAll | .Select | .Deselect | .SelectAll | .DeselectAll
+            | .Exclude | .ExcludeMulti => true,
+        _ => false,
+    }
+}
+
+/// `$FZF_ACTION` skips these.
+priv fn runs_command(action: bff.cli.Action) -> bool {
+    action is .Transform { .. } | .TransformField { .. } | .Execute(_) | .ExecuteSilent(_)
+}
+
+/// Focus bindings run right after what moved the focus.
+pub fn App.follow_focus(mut a: App) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    if a.is_blocked() || a.following_focus { return }
+    a.following_focus = true
+    for _ in 0..MAX_FOCUS_ROUNDS {
+        if a.outcome is .Some(_) || !a.has_new_focus() { break }
+        if a.actions(.Event(.Focus)) is .Some(actions) { a.run(actions, .None) } else { break }
+    }
+    a.following_focus = false
+}
+
+fn App.has_new_focus(mut a: App) -> bool {
+    let item = a.s.current_item(mut a.session)
+    if a.focus is .None && item is .None { return false }
+    let focus = (a.s.view.input_rev, item)
+    if a.focus is .Some(old) && (old == focus || (old.1 is .None && item is .None)) { return false }
+    let key: Option<Vec<u32>> = if item is .Some(id) && !a.s.o.id_nth.is_empty() { .Some(a.key_of(id)) } else { .None }
+    let same = a.focus is .Some(old) && old.0 != focus.0 && key is .Some(_) && a.focus_key == key
+    a.focus = .Some(focus)
+    a.focus_key = key
+    !same
+}
+
+/// Raises what follows from a binding, and then searches and reloads.
+fn App.finish(mut a: App, before: Before) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    let changed = a.finish_query(before, false)
+    if a.changes.reached_start {
+        a.changes.reached_start = false
+        if a.actions(.Event(.BackwardEof)) is .Some(actions) { a.run(actions, .None) }
+        changed = a.finish_query(before, changed)
+    }
+    if a.s.selections != before.selections && a.actions(.Event(.Multi)) is .Some(actions) {
+        a.run(actions, .None)
+        let _ = a.finish_query(before, changed)
+    }
+    if a.changes.layout {
+        a.changes.layout = false
+        a.fit()
+    }
+    if a.outcome is .Some(_) { return }
+    // Also when the next key comes before the next frame.
+    a.s.scroll_query()
+    a.submit()
+    a.start_reload()
+}
+
+/// Raises `change` once.
+fn App.finish_query(mut a: App, before: Before, raised: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    a.s.editor.limit()
+    if raised || a.s.editor.text == before.query { return raised }
+    if a.actions(.Event(.Change)) is .Some(actions) {
+        a.run(actions, .None)
+        a.s.editor.limit()
+    }
+    true
+}
+
+fn App.start_reload(mut a: App) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    let .Some(reload) = std.mem.replace(mut a.new_reload, .None) else { return }
+    let Reload { command, sync } = reload
+    let env = a.environment(false, .None)
+    a.reload_text = std.text.from_utf8_lossy(command.text)
+    a.read_command(command, env, sync)
+}
+
+/// Makes the output of a command the list, with `hold` once it is complete.
+pub fn App.read_command(mut a: App, move command: bff.child.Command, env: bff.child.Env, hold: bool) needs { std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    let (job, fd) = a.runner.start_reload(command, env)
+    a.reload_job = .Some(job)
+    a.loaded = false
+    a.announced = .None
+    a.s.reading = true
+    if fd is .Some(fd) { if (try a.session.feed_fd(fd, true, a.separator(), hold)) is .Err(_) { a.outcome = .Some(.Failed) } }
+}
+
+/// Accepts the selection.
+fn App.accept(mut a: App) needs { std.os.Libc, std.sys.ProcSys, terminal.TermWakeSys, bff.child.Posix } {
+    a.refresh(.Current)
+    a.outcome = .Some(.Accept)
+}
+
+fn App.perform(mut a: App, action: bff.cli.Action, key: Option<bff.cli.Key>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    let known = a.s.edit(action, key, mut a.changes) || a.s.move_or_select(mut a.session, action)
+        || a.s.look(mut a.session, action, mut a.changes) || a.s.scroll_preview(action)
+        || a.leave(action, key) || a.change_search(action) || a.change_preview(action) || a.rebind(action, key)
+    if !known { a.run_command(action, key) }
+    if a.changes.redraw {
+        a.changes.redraw = false
+        if !a.resize() { a.outcome = .Some(.Failed) }
+    }
+    if a.changes.layout {
+        a.changes.layout = false
+        a.fit()
+    }
+}
+
+/// Actions that end bff or stop it for a while.
+fn App.leave(mut a: App, action: bff.cli.Action, key: Option<bff.cli.Key>) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, terminal.TermWakeSys, bff.child.Posix } {
+    let has_items = !a.s.selected.is_empty() || a.s.count() > 0
+    match action {
+        .Accept => a.outcome = .Some(.Accept),
+        .AcceptNonEmpty => if has_items || (!a.s.reading && a.s.view.total == 0) { a.outcome = .Some(.Accept) },
+        .AcceptOrPrintQuery => a.outcome = .Some(if has_items { .Accept } else { .PrintQuery }),
+        .PrintQuery => a.outcome = .Some(.PrintQuery),
+        .Abort => a.outcome = .Some(.Quit),
+        .Cancel => if a.s.editor.text.is_empty() { a.outcome = .Some(.Quit) } else { a.s.editor.kill(0, a.s.editor.text.len()) },
+        .BackwardDeleteCharEof => if a.s.editor.text.is_empty() { a.outcome = .Some(.Quit) } else { a.s.editor.delete_before() },
+        .DeleteCharEof => if !a.s.editor.delete_after() && a.s.editor.cursor == 0 { a.outcome = .Some(.Quit) },
+        .Close => if a.s.windows.preview is .Some(_) { a.set_preview_hidden(true) } else { a.outcome = .Some(.Quit) },
+        .Print(text) => a.printed.push(text.clone()),
+        .Suspend => a.suspend(),
+        .Become(template) => if a.expand(template, false) is .Some(command) {
+            let env = a.environment(false, .None)
+            a.outcome = .Some(.Become { command, env })
+        },
+        .ToggleZoom => if !a.tty.options.full {
+            a.zoom(!a.tty.zoomed)
+            a.events.push(.Resize)
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Actions that change what is searched for or where.
+fn App.change_search(mut a: App, action: bff.cli.Action) -> bool needs { std.os.Libc, std.sys.ProcSys, terminal.TermWakeSys, bff.child.Posix } {
+    match action {
+        .EnableSearch => a.s.o.disabled = false,
+        .DisableSearch => a.s.o.disabled = true,
+        .ToggleSearch => a.s.o.disabled = !a.s.o.disabled,
+        .ToggleSort => {
+            a.s.o.sort = !a.s.o.sort
+            a.session.toggle_sort()
+            a.wanted_rev += 1
+        },
+        .Exclude => if a.s.current_item(mut a.session) is .Some(id) {
+            if a.s.is_selected(id) { a.s.deselect(id) }
+            a.exclude([id])
+        },
+        .ExcludeMulti => {
+            let ids = a.chosen()
+            a.s.clear_selection()
+            a.exclude(ids)
+        },
+        .RestoreExcluded => {
+            a.session.restore_excluded()
+            a.wanted_rev += 1
+        },
+        .ReplaceQuery => if a.s.current_item(mut a.session) is .Some(id) {
+            let text = a.session.display(id)
+            a.s.editor.set(if a.s.o.ansi { bff.ansi.strip(text) } else { text })
+        },
+        _ => return false,
+    }
+    true
+}
+
+fn App.exclude(mut a: App, ids: [bff.engine.ItemId]) needs { terminal.TermWakeSys } {
+    if ids.is_empty() { return }
+    a.session.exclude(ids)
+    a.wanted_rev += 1
+}
+
+fn App.set_preview_hidden(mut a: App, hidden: bool) needs { std.os.Libc, std.sys.ProcSys, terminal.TermWakeSys, bff.child.Posix } {
+    a.s.preview_forced = false
+    a.s.change_window({ mut w: bff.cli.PreviewWindow => w.hidden = hidden })
+    a.fit()
+    if hidden { a.runner.cancel_kind(.Preview) }
+    a.preview_key = .None
+}
+
+/// Actions about what the preview window shows, and how.
+fn App.change_preview(mut a: App, action: bff.cli.Action) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    let has_command = !a.s.o.preview.command.is_empty()
+    let window = a.s.window()
+    let shown = a.s.windows.preview is .Some(_) || (has_command && !window.hidden && window.size.value == 0.0)
+    match action {
+        .ShowPreview(.First) => if has_command && !shown { a.set_preview_hidden(false) },
+        .HidePreview(.First) => if shown { a.set_preview_hidden(true) },
+        .TogglePreview(.First) => if has_command || shown { a.set_preview_hidden(shown) },
+        .RefreshPreview(.First) => a.preview_key = .None,
+        .Preview { pane: .First, command } => {
+            if a.s.windows.preview is .None {
+                a.s.preview_forced = true
+                a.fit()
+            }
+            let key = a.current_preview_key()
+            a.start_preview(command, key)
+        },
+        .ChangePreview { pane: .First, command } => if a.s.o.preview.command != command {
+            a.s.o.preview.command = command.clone()
+            a.s.preview_forced = false
+            a.fit()
+            a.preview_key = .None
+        },
+        .ChangePreviewWindow { pane: .First, layouts } => a.change_layout(layouts, window),
+        _ => return false,
+    }
+    true
+}
+
+/// The list as an earlier use of the same action has turned it.
+fn App.turned(a: App, list: str) -> str {
+    if a.turns.lookup(list) is .Some(turned) { turned.clone() } else { list.clone() }
+}
+
+fn App.change_layout(mut a: App, layouts: Vec<str>, old: bff.cli.PreviewWindow) needs { std.os.Libc, std.sys.ProcSys, terminal.TermWakeSys, bff.child.Posix } {
+    let list = std.text.join(layouts, "|")
+    let values = a.turned(list).split("|")
+    let text = values[0].clone()
+    let window = a.s.first_window.clone()
+    window.wrap = a.s.o.preview.window.wrap
+    window.wrap_word = a.s.o.preview.window.wrap_word
+    if !text.is_empty() { window.hidden = false }
+    if (try bff.cli.PreviewWindow.with(window, text, .First, a.s.o.default_border)) is .Ok(new) { a.s.o.preview.window = new.clone() }
+    let turned = [value.clone() for value in values.view_of()[1..]]
+    turned.push(text)
+    a.turns.insert(list.clone(), std.text.join(turned, "|"))
+    let was_shown = a.s.windows.preview is .Some(_)
+    a.fit()
+    if !was_shown || old.hidden { a.preview_key = .None }
+}
+
+/// Actions about bindings.
+fn App.rebind(mut a: App, action: bff.cli.Action, key: Option<bff.cli.Key>) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    match action {
+        .Unbind(triggers) => for trigger in triggers { a.unbind(trigger) },
+        .Rebind(triggers) => for trigger in triggers { a.bind_again(trigger) },
+        .ToggleBind(triggers) => for trigger in triggers {
+            if a.s.o.actions_for(trigger) is .Some(_) { a.unbind(trigger) } else { a.bind_again(trigger) }
+        },
+        .Trigger(triggers) => for trigger in triggers {
+            if a.triggering.contains(trigger) { continue }
+            let .Some(actions) = a.actions(trigger) else { continue }
+            a.triggering.push(trigger)
+            a.run(actions, if trigger is .Key(k) { .Some(k) } else { key })
+            a.triggering.truncate(a.triggering.len() - 1)
+        },
+        _ => return false,
+    }
+    true
+}
+
+fn App.unbind(mut a: App, trigger: bff.cli.Trigger) { a.s.o.binds.retain({ bind => bind.trigger != trigger }) }
+
+fn App.bind_again(mut a: App, trigger: bff.cli.Trigger) {
+    for bind in a.bound {
+        if bind.trigger != trigger { continue }
+        a.unbind(trigger)
+        a.s.o.binds.push(bff.cli.Bind { trigger, actions: bind.actions.clone() })
+        return
+    }
+}
+
+/// Actions that run commands, or use their output.
+fn App.run_command(mut a: App, action: bff.cli.Action, key: Option<bff.cli.Key>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    match action {
+        .Execute(command) => a.run_on_terminal(command),
+        .ExecuteSilent(command) => a.run_silent(command),
+        .Reload { command, sync } => a.plan_reload(command, sync),
+        .Transform { command, background: false } | .TransformField { command, background: false, .. } => {
+            a.start_preview_now()
+            let expanded = a.expand(command, true)
+            let env = a.environment(false, .None)
+            let output = if move expanded is .Some(command) { a.wait_for(a.runner.start(.Capture, command, env)) } else { [] }
+            a.use_output(action, output, key)
+        },
+        .Transform { command, .. } | .TransformField { command, .. } => {
+            let .Some(expanded) = a.expand(command, true) else { return }
+            let env = a.environment(false, .None)
+            let job = a.runner.start(.Capture, expanded, env)
+            a.captures.push(Capture { job, action: action.clone() })
+        },
+        .ChangeField { field, value } => a.change_field(field, value, true),
+        .BgCancel => {
+            for capture in a.captures { a.runner.cancel(capture.job) }
+            a.captures = []
+        },
+        _ => {},
+    }
+}
+
+fn App.plan_reload(mut a: App, template: str, sync: bool) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, terminal.TermWakeSys, bff.child.Posix } {
+    a.s.failed = .None
+    let .Some(command) = a.expand(template, false) else { return }
+    a.drop_reload()
+    a.new_reload = .Some(Reload { command, sync })
+    a.s.reading = true
+    if a.s.o.id_nth.is_empty() { return }
+    a.track_sync = sync
+    if a.s.tracking is .Off { return }
+    if a.s.current_item(mut a.session) is .Some(id) {
+        a.track_key = .Some(a.key_of(id))
+        a.s.track_blocked = true
+    }
+}
+
+/// Forgets a planned reload that will not run.
+pub fn App.drop_reload(mut a: App) needs { std.os.Libc } {
+    if std.mem.replace(mut a.new_reload, .None) is .Some(reload) { bff.child.remove_files(reload.command.files) }
+}
+
+priv fn trim_breaks(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let (from, to) = (0u64, bytes.len())
+    while from < to && (bytes[from] == '\n' || bytes[from] == '\r') { from += 1 }
+    while to > from && (bytes[to - 1] == '\n' || bytes[to - 1] == '\r') { to -= 1 }
+    text[from..to].clone()
+}
+
+/// Does with the output of a `transform` what it is for.
+pub fn App.use_output(mut a: App, action: bff.cli.Action, output: [u8], key: Option<bff.cli.Key>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    let text = std.text.from_utf8_lossy(output)
+    match action {
+        .Transform { .. } => {
+            if (try bff.cli.parse_actions(trim_breaks(text), a.s.o.default_border)) is .Ok(actions) {
+                if refused(actions) is .None { a.run(actions.clone(), key) }
+            }
+        },
+        .TransformField { field: .Header, .. } => a.change_field(.Header, text, false),
+        .TransformField { field: .Footer, .. } => a.change_field(.Footer, text, false),
+        .TransformField { field, .. } => a.change_field(field, text.split("\n")[0], false),
+        _ => {},
+    }
+}
+
+/// The same, for a `bg-transform`, which `wait` does not stop.
+fn App.use_background(mut a: App, action: bff.cli.Action, output: [u8]) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    let before = a.before()
+    let (blocked_at, tracking) = (a.blocked_at, a.s.track_blocked)
+    a.blocked_at = 0
+    a.s.track_blocked = false
+    a.use_output(action, output, .None)
+    if blocked_at > 0 { a.blocked_at = blocked_at }
+    a.s.track_blocked = tracking && a.track_key is .Some(_)
+    a.finish(before)
+}
+
+fn App.change_field(mut a: App, field: bff.cli.Field, value: str, cycles: bool) needs { std.os.Libc, std.sys.ProcSys, terminal.TermWakeSys, bff.child.Posix } {
+    match field {
+        .Nth => a.change_nth(value, cycles),
+        .WithNth => a.change_with_nth(value, cycles),
+        .HeaderLines => a.change_header_lines(value),
+        _ => { let _ = a.s.set_field(field, value, mut a.changes) },
+    }
+}
+
+fn App.change_header_lines(mut a: App, value: str) needs { std.os.Libc, terminal.TermWakeSys } {
+    let count = bff.fields.parse_int(value) ?? return
+    if count < 0 { return }
+    let count = std.num.min(count, bff.cli.MOST_CELLS).to_u64()
+    if count == a.s.o.header_lines { return }
+    a.returning = a.s.current_item(mut a.session)
+    a.s.o.header_lines = count
+    for id in a.s.selection() { if id.index < count { a.s.deselect(id) } }
+    a.session.set_header_lines(count)
+    a.wanted_rev += 1
+    a.take_header()
+    a.changes.layout = true
+}
+
+priv fn is_all(nth: [bff.fields.Range]) -> bool { nth.len == 0 || (nth.len == 1 && nth[0].first == 1 && nth[0].last == -1) }
+
+priv fn same_nth(a: [bff.fields.Range], b: [bff.fields.Range]) -> bool { ranges_text(a) == ranges_text(b) || (is_all(a) && is_all(b)) }
+
+fn App.change_nth(mut a: App, list: str, cycles: bool) needs { terminal.TermWakeSys } {
+    let first = a.s.o.nth.clone()
+    let now = a.s.nth.clone()
+    let value = list.clone()
+    if cycles {
+        let (next, turned) = next_value(a.turned(list),
+            { v => same_nth(now, if v.is_empty() { first } else { bff.fields.parse_ranges(v) ?? [] }) },
+            { v => v.is_empty() || bff.fields.parse_ranges(v) is .Some(_) })
+        value = next
+        a.turns.insert(list.clone(), turned)
+    }
+    let parsed: Option<Vec<bff.fields.Range>> = if value.is_empty() { .Some(first.clone()) } else { bff.fields.parse_ranges(value) }
+    let .Some(nth) = parsed else { return }
+    if same_nth(nth, now) { return }
+    a.s.nth_text = ranges_text(nth)
+    a.s.nth = nth.clone()
+    a.s.cache.clear()
+    a.session.set_nth(nth)
+    a.wanted_rev += 1
+}
+
+/// Works only if `--with-nth` was given.
+fn App.change_with_nth(mut a: App, list: str, cycles: bool) needs { terminal.TermWakeSys } {
+    if a.s.o.with_nth is .None { return }
+    let first = a.s.o.with_nth_text.clone()
+    let now = a.s.with_nth_text.clone()
+    let value = list.clone()
+    if cycles {
+        let (next, turned) = next_value(a.turned(list),
+            { v => (if v.is_empty() { first } else { v }) == now },
+            { v => v.is_empty() || bff.fields.Template.parse(std.bytes.of_str(v)) is .Some(_) })
+        value = next
+        a.turns.insert(list.clone(), turned)
+    }
+    if value.is_empty() { value = first }
+    if value == now { return }
+    let .Some(template) = bff.fields.Template.parse(std.bytes.of_str(value)) else { return }
+    a.s.with_nth_text = value
+    a.s.cache.clear()
+    a.session.set_with_nth(.Some(template))
+    a.wanted_rev += 1
+}

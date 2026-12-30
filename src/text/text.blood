@@ -1,0 +1,98 @@
+/// Text as fzf's matcher sees it: a sequence of scalars, with Go's character classes and lowercase.
+namespace bff.text
+
+/// The order is fzf's: everything up to `Delimiter` ends a word.
+@derive(Copy, Eq, Ord, Show)
+pub enum Class { White, NonWord, Delimiter, Lower, Upper, Letter, Number }
+
+priv const CLASSES: [Class; 7] = [.White, .NonWord, .Delimiter, .Lower, .Upper, .Letter, .Number]
+
+priv const REPLACEMENT: u32 = 0xFFFD
+
+/// The scalar at `at` and its length. Every byte that isn't part of a valid sequence is its own U+FFFD, as in Go.
+pub fn scalar_at(bytes: [u8], at: u64) -> (u32, u64) {
+    try {
+        let d = std.bytes.decode_utf8_at(bytes, at)?
+        let c: u32 = d.c
+        (c, d.len)
+    } catch {
+        std.Malformed { .. } => (REPLACEMENT, 1u64),
+    }
+}
+
+pub fn decode(bytes: [u8]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(bytes.len())
+    let at: u64 = 0
+    while at < bytes.len() {
+        let (scalar, len) = scalar_at(bytes, at)
+        out.push(scalar)
+        at += len
+    }
+    out
+}
+
+pub fn encode(text: [u32]) -> str {
+    let out = ""
+    for c in text { out.push_scalar(c) }
+    out
+}
+
+/// The value of the last run that starts at or before `c`.
+priv fn run_value(runs: [(u32, u8)], c: u32) -> u8 {
+    runs[runs.partition_point { run => run.0 <= c } - 1].1
+}
+
+/// Never `Delimiter`: which characters delimit depends on the scoring scheme.
+pub fn class_of(c: u32) -> Class { if c < 128 { ascii_class(c) } else { CLASSES[run_value(CLASS_RUNS, c).to_u64()] } }
+
+/// What the tables say too, but much faster.
+priv fn ascii_class(c: u32) -> Class {
+    if c >= 'a' && c <= 'z' { return .Lower }
+    if c >= 'A' && c <= 'Z' { return .Upper }
+    if c >= '0' && c <= '9' { return .Number }
+    if c == ' ' || c >= 9 && c <= 13 { .White } else { .NonWord }
+}
+
+pub fn is_space(c: u32) -> bool { class_of(c) == .White }
+
+pub fn lower(c: u32) -> u32 {
+    if c < 128 { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+    let i = LOWER_RUNS.partition_point { run => run.1 < c }
+    if i == LOWER_RUNS.len() { return c }
+    let (first, _, step, delta) = LOWER_RUNS[i]
+    if c < first || (c - first) % step != 0 { return c }
+    (c.to_i32() + delta).to_u32()
+}
+
+/// All other characters whose lower case form is `c`.
+pub fn uppers_of(c: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for (first, last, step, delta) in LOWER_RUNS {
+        let from = c.to_i64() - delta.to_i64()
+        if from >= first.to_i64() && from <= last.to_i64() && (from - first.to_i64()) % step.to_i64() == 0 { out.push(from.to_u32()) }
+    }
+    out
+}
+
+pub fn lower_all(text: [u32]) -> Vec<u32> { [lower(c) for c in text] }
+
+/// Strips the accent from a Latin letter. fzf calls this normalization.
+pub fn strip_accent(c: u32) -> u32 {
+    if c < 128 { return c }
+    let i = LATIN.partition_point { row => row.0 < c }
+    if i < LATIN.len() && LATIN[i].0 == c { LATIN[i].1 } else { c }
+}
+
+pub fn strip_accents(text: [u32]) -> Vec<u32> { [strip_accent(c) for c in text] }
+
+pub fn leading_spaces(text: [u32]) -> u64 {
+    let n: u64 = 0
+    while n < text.len() && is_space(text[n]) { n += 1 }
+    n
+}
+
+pub fn trailing_spaces(text: [u32]) -> u64 {
+    let n: u64 = 0
+    while n < text.len() && is_space(text[text.len() - 1 - n]) { n += 1 }
+    n
+}

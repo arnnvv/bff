@@ -1,0 +1,144 @@
+/// Lists files and directories in parallel, for when there is no other input. Finds the same paths
+/// as fzf's walker, in no particular order.
+namespace bff.walk
+
+/// Output a thread gathers before it writes.
+priv const BATCH: u64 = 32_768
+priv const DIRENT_BYTES: u64 = 65_536
+/// More threads than this only wait for the kernel's locks.
+priv const MAX_THREADS: u64 = 8
+
+priv const DT_DIR: u8 = 4
+priv const DT_LINK: u8 = 10
+priv const DT_UNKNOWN: u8 = 0
+
+@derive(Copy) @repr(C) pub struct Pipe { priv read: i32 = -1, priv write: i32 = -1 }
+
+pub extern service Pipes {
+    fn pipe(mut ends: Pipe) -> i32 fails { std.os.Errno } = "pipe"
+    fn signal(number: i32, handler: u64) -> u64 = "signal"
+}
+
+priv const SIGPIPE: i32 = 13
+priv const IGNORE: u64 = 1
+
+/// The threads that write paths to `fd`.
+pub linear struct Walker {
+    /// Ends when everything is listed. Whoever reads it closes it.
+    pub fd: i32
+    priv stop: std.sync.Shared<std.sync.Atomic<bool>>
+    priv threads: Vec<std.sys.Thread<()>>
+}
+
+@derive(Copy, Eq) pub struct Identity { priv device: u64, priv inode: u64 }
+
+/// A directory to list, by the path it is opened with.
+pub struct Directory { priv path: Vec<u8>, priv root: u64 }
+
+pub struct Walk {
+    priv kinds: bff.cli.WalkerKinds
+    priv skip: Skip
+    /// For each root its real directory and all those above it. Links to them are not followed:
+    /// that would walk a superset of the tree.
+    priv above_roots: Vec<Vec<Identity>>
+    priv separator: u8
+    priv threads: u64
+    priv queue: std.sync.Channel<Directory>
+    /// Directories found but not yet listed. The roots count as one until they are found.
+    priv pending: std.sync.Atomic<u64>
+    priv stop: std.sync.Shared<std.sync.Atomic<bool>>
+    /// Closed with the last thread, so that the reader sees the end.
+    priv output: std.sync.Mutex<std.os.Fd>
+}
+
+/// `--walker-skip`, by how a name in it matches.
+pub struct Skip { priv names: Vec<Vec<u8>>, priv paths: Vec<Vec<u8>>, priv suffixes: Vec<Vec<u8>> }
+
+pub fn Skip.new(words: [str]) -> Skip {
+    let skip = Skip { names: [], paths: [], suffixes: [] }
+    for word in words {
+        if !word.contains("/") { skip.names.push(std.bytes.of_str(word)) }
+        else if word.starts_with("/") { skip.suffixes.push(std.bytes.of_str(word)) }
+        else {
+            skip.paths.push(std.bytes.of_str(word))
+            skip.suffixes.push(std.bytes.of_str("/$word"))
+        }
+    }
+    skip
+}
+
+pub fn Skip.has(skip: Skip, path: [u8], name: [u8]) -> bool {
+    skip.names.any({ n => std.bytes.eq(n, name) })
+        || skip.paths.any({ p => std.bytes.eq(p, path) })
+        || skip.suffixes.any({ s => std.bytes.ends_with(path, s) })
+}
+
+/// Starts to list what `o` asks for, each path followed by a newline, or a NUL with `--read0`.
+/// From then on bff ignores SIGPIPE.
+pub fn open(o: bff.cli.Options) -> Walker needs { Pipes, std.sys.Threads, std.os.Libc } fails { std.sys.IoError } {
+    // A reader that leaves early must end the walk, not bff.
+    let _ = Pipes.signal(SIGPIPE, IGNORE)
+    let pipe = Pipe {}
+    try {
+        let _ = Pipes.pipe(mut pipe)?
+        std.sys.close_on_exec(pipe.read)?
+        std.sys.close_on_exec(pipe.write)?
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, "pipe") }
+    let output = std.os.from_raw(pipe.write)
+    let threads = std.num.min(std.os.cpu_count(), MAX_THREADS)
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    let walk = std.sync.Shared.new<Walk>(Walk {
+        kinds: o.walker
+        skip: Skip.new(o.walker_skip)
+        above_roots: o.walker_roots.map({ root => if o.walker.follow { directories_above(root) } else { [] } })
+        separator: if o.read0 { '\0' } else { '\n' }
+        threads
+        queue: std.sync.Channel.unbounded<Directory>()
+        pending: std.sync.Atomic.new<u64>(1)
+        stop: std.sync.Shared.share<std.sync.Atomic<bool>>(stop)
+        output: std.sync.Mutex.new(move output)
+    })
+    let started = Vec.new_linear<std.sys.Thread<()>>()
+    // The first one lists the roots, and the others help as soon as there is more to do.
+    for id in 0..threads {
+        let task = Task { walk: std.sync.Shared.share<Walk>(walk), roots: if id == 0 { o.walker_roots.clone() } else { [] } }
+        match move std.sys.Thread.spawn(move task, { move t: Task => t.run() }) {
+            .Ok(thread) => started.push_linear(move thread),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                let Task { walk: unused, .. } = move arg
+                release_walk(move unused)
+                if id == 0 {
+                    join_all(move started)
+                    release_walk(move walk)
+                    std.sync.Shared.release_atomic<bool>(move stop)
+                    std.os.close_quiet(std.os.from_raw(pipe.read))
+                    fail error
+                }
+            },
+        }
+    }
+    release_walk(move walk)
+    Walker { fd: pipe.read, stop, threads: started }
+}
+
+priv fn join_all(move threads: Vec<std.sys.Thread<()>>) {
+    threads.drain_with({ move t => std.sys.Thread.join<()>(move t) })
+}
+
+/// Stops the walk. The reader must have closed `fd`.
+pub fn Walker.close(move w: Walker) {
+    let Walker { stop, threads, .. } = move w
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { s => s.store(true, .Relaxed) })
+    join_all(move threads)
+    std.sync.Shared.release_atomic<bool>(move stop)
+}
+
+priv fn release_walk(move walk: std.sync.Shared<Walk>) needs { std.os.Libc } {
+    std.sync.Shared.release_with<Walk>(move walk, { move w =>
+        let Walk { queue, stop, output, .. } = move w
+        std.sync.Channel.release<Directory>(move queue)
+        std.sync.Shared.release_atomic<bool>(move stop)
+        std.os.close_quiet(std.sync.Mutex.into_inner(move output))
+    })
+}

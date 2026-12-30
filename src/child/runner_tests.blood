@@ -1,0 +1,27 @@
+namespace bff.child
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn sh() -> Shell { shell_of("/bin/sh", ["-c"], "/tmp") }
+
+priv fn command(text: str) -> Command { Command { text: std.bytes.of_str(text), files: [] } }
+
+priv fn text_of(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+test "capture, exit status and first line" {
+    provide { std.sys.SystemEnv, Posix, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, terminal.TermWakeSys } {
+        let r = Runner.open(sh(), .None)
+        let env = Env.inherited()
+        let a = r.start(.Capture, command("echo one; echo two; echo no >&2; exit 3"), env)
+        let b = r.start(.Line, command("printf 'one\\r\\ntwo\\n'"), env)
+        let c = r.start(.Silent, command("exit 4"), env)
+        let .Some(.Done { output, exit, .. }) = r.wait(a, 5 * SECOND) else { assert false; return }
+        assert text_of(output) == "one\ntwo\n"
+        assert exit == .Code(3)
+        let .Some(.Done { output: line, .. }) = r.wait(b, 5 * SECOND) else { assert false; return }
+        assert text_of(line) == "one"
+        let .Some(.Done { exit: silent, .. }) = r.wait(c, 5 * SECOND) else { assert false; return }
+        assert silent == .Code(4)
+        r.close()
+    }
+}

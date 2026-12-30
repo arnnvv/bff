@@ -1,0 +1,12 @@
+[
+  {
+    "id": "go-regex-dialect",
+    "reason": "--delimiter: Go and Blood's regex package disagree on \\p{..}, \\Q..\\E, (?flags), set operators (&&, --) and stacked repeats (a++). The delimiters people use, such as \\s+ or [:,], agree.",
+    "arguments": "(^|\\x00)(-d\\x00?|--delimiter[=\\x00])[^\\x00]*(\\\\[pPQ]|\\(\\?[a-zA-Z]|&&|\\[[^\\x00\\]]*--|[*+?}][*+])"
+  },
+  {
+    "id": "invalid-bytes-kept",
+    "reason": "bff prints a line exactly as it was read; fzf prints U+FFFD for each byte that isn't UTF-8, so a file name in another encoding can't be opened. Applies only if the outputs are equal once bff's invalid bytes are replaced the same way.",
+    "kind": "invalid bytes kept"
+  }
+]

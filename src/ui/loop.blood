@@ -1,0 +1,220 @@
+/// The event loop: waits for keys, results, commands and timers, and draws.
+namespace bff.ui
+
+/// Least time between two frames that only new input asks for.
+priv const FRAME_NS: u64 = 8_000_000
+priv const SPIN_NS: u64 = 100_000_000
+/// A search may take this long before the screen says that `wait` waits.
+priv const WAIT_FEEDBACK_NS: u64 = 200_000_000
+
+@derive(Copy)
+priv struct Timer { priv event: bff.cli.Event, priv period: u64, priv due: u64 }
+
+priv struct Pace {
+    /// Something on the screen may have changed.
+    priv dirty: bool
+    /// Do not hold the next frame back.
+    priv at_once: bool
+    priv drawn_at: u64
+    priv spun_at: u64
+    priv timers: Vec<Timer>
+}
+
+priv fn timers_of(o: bff.cli.Options) -> Vec<Timer> {
+    let now = std.perf.now_ns()
+    let timers: Vec<Timer> = []
+    for bind in o.binds {
+        if bind.trigger is .Event(.Every { milliseconds }) {
+            let period = std.num.max(milliseconds.to_u64(), 1) * 1_000_000
+            timers.push(Timer { event: .Every { milliseconds }, period, due: now + period })
+        }
+    }
+    timers
+}
+
+/// Runs until there is an outcome.
+pub fn App.loop_until_done(mut a: App, channel: terminal.WakeChannel, signals: std.sys.SignalWatcher) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix, terminal.TermWakeCtlSys, std.sys.Signals } {
+    let pace = Pace { dirty: true, at_once: true, drawn_at: 0, spun_at: 0, timers: timers_of(a.s.o) }
+    let signal_fd = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
+    a.events.push(.Start)
+    while a.outcome is .None {
+        a.settle(mut pace)
+        if a.outcome is .Some(_) { return }
+        a.draw(mut pace)
+        a.send()
+        let bits = channel.wait(a.tty.fd, signal_fd, a.time_left(pace))
+        if bits < 0 && bits != -std.os.EINTR { a.outcome = .Some(.Failed) }
+        if bits < 0 { continue }
+        if bits & terminal.WAIT_EXTRA != 0 && (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) {
+            a.outcome = .Some(.Quit)
+            return
+        }
+        if take_resumed() || bits & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED) != 0 { a.take_size(mut pace) }
+        a.take_input(bits & terminal.WAIT_INPUT != 0, mut pace)
+        if a.outcome is .Some(_) { return }
+        if bits & terminal.WAIT_WAKE != 0 { a.take_news(mut pace) }
+        a.take_time(mut pace)
+    }
+}
+
+fn App.take_size(mut a: App, mut pace: Pace) needs { std.os.Libc } {
+    if !a.resize() { a.outcome = .Some(.Failed) }
+    a.events.push(.Resize)
+    pace.dirty = true
+    pace.at_once = true
+}
+
+fn App.take_input(mut a: App, readable: bool, mut pace: Pace) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    let due = a.tty.deadline()
+    if !readable && !a.tty.has_input() && (due == 0 || std.perf.now_ns() < due) { return }
+    let .Some(inputs) = a.tty.input(readable) else {
+        a.outcome = .Some(.Quit)
+        return
+    }
+    for input in inputs {
+        match input {
+            .Key { code, mods, .. } => if key_of(code, mods) is .Some(key) { a.press(key) },
+            .Paste(bytes) => a.paste(bytes),
+            .Mouse { kind, button, row, column, mods } => {
+                let report = Report { kind, button, row, column, mods }
+                let mouse = std.mem.replace(mut a.mouse, Mouse.new())
+                let trigger: Option<bff.cli.Trigger> = if a.is_blocked() { .None } else { a.s.click(mut a.session, mut mouse, report, std.perf.now_ns()) }
+                a.mouse = mouse
+                if trigger is .Some(t) { a.trigger(t) }
+            },
+        }
+        a.process_events()
+        if a.outcome is .Some(_) { return }
+        pace.dirty = true
+        pace.at_once = true
+    }
+}
+
+/// Takes over new results and output of commands.
+fn App.take_news(mut a: App, mut pace: Pace) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    let events = a.runner.poll()
+    for event in events {
+        match event {
+            .Output { job, bytes } => if a.s.preview.job is .Some(id) && id == job { a.feed_preview(bytes) },
+            .Done { job, kind, exit, output, error } => a.take_end(job, kind, exit, output, error),
+        }
+    }
+    let old = a.s.view
+    a.refresh(.Now)
+    pace.dirty = true
+    // Somebody waits for the answer to a new query, for the first items, and for the last.
+    if a.s.view.query_rev != old.query_rev || (old.total == 0 && a.s.view.total > 0) || (old.reading && !a.s.view.reading) { pace.at_once = true }
+}
+
+/// A command has ended.
+fn App.take_end(mut a: App, job: u64, kind: bff.child.Kind, exit: std.sys.Exit, output: [u8], error: Option<str>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    match kind {
+        .Preview => if a.s.preview.job is .Some(id) && id == job {
+            if error is .Some(message) { a.feed_preview(std.bytes.of_str(message)) }
+            if std.mem.replace(mut a.s.preview.next, .None) is .Some(next) {
+                next.finish()
+                a.s.preview.next = .Some(next)
+                a.show_preview()
+            } else {
+                a.s.preview.content.finish()
+                a.s.preview.keep_up(a.s.preview_page())
+            }
+            a.s.preview.job = .None
+        },
+        .Reload => if a.reload_job is .Some(id) && id == job {
+            a.reload_job = .None
+            if !(exit is .Code(0)) || error is .Some(_) { a.s.failed = .Some(a.reload_text.clone()) }
+            a.refresh(.Now)
+        },
+        .Line => if a.info_job is .Some(id) && id == job {
+            a.info_job = .None
+            a.s.info = .Some(Styled.of(std.text.from_utf8_lossy(output).split("\n")[0]))
+        },
+        .Capture => {
+            let .Some(i) = a.captures.find_index({ capture => capture.job == job }) else { return }
+            let action = a.captures[i].action.clone()
+            a.captures.retain({ capture => capture.job != job })
+            a.use_background(action, output)
+        },
+        .Silent => {},
+    }
+}
+
+/// The spinner, the slow preview, `every` and the hint that `wait` waits.
+fn App.take_time(mut a: App, mut pace: Pace) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    let now = std.perf.now_ns()
+    if a.check_preview_time() { pace.dirty = true }
+    if a.is_spinning() && now >= pace.spun_at + SPIN_NS {
+        a.s.spinner_frame = now / SPIN_NS
+        pace.spun_at = now
+        pace.dirty = true
+    }
+    if a.blocked_at > 0 && !a.s.waiting && now >= a.blocked_at + WAIT_FEEDBACK_NS {
+        a.s.waiting = true
+        pace.dirty = true
+    }
+    for i in 0..pace.timers.len() {
+        if now < pace.timers[i].due { continue }
+        // Ticks that were missed are not made up for.
+        pace.timers[i].due = now + pace.timers[i].period
+        a.raise(pace.timers[i].event)
+        pace.dirty = true
+    }
+}
+
+fn App.is_spinning(a: App) -> bool {
+    (a.s.reading && !a.s.o.no_input) || (a.s.preview.job is .Some(_) && a.s.windows.preview is .Some(_))
+}
+
+/// Raises the events that are due, until there are none.
+fn App.process_events(mut a: App) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    while a.outcome is .None && !a.events.is_empty() {
+        let event = a.events[0]
+        a.events = a.events.view_of()[1..].to_vec()
+        a.raise(event)
+    }
+    a.resume()
+}
+
+/// Follows up everything that has happened.
+fn App.settle(mut a: App, mut pace: Pace) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Threads, terminal.TermWakeSys, bff.child.Posix } {
+    a.process_events()
+    a.follow_focus()
+    a.process_events()
+    if a.outcome is .Some(_) { return }
+    a.check_preview()
+    if pace.dirty { a.check_info() }
+}
+
+fn App.draw(mut a: App, mut pace: Pace) needs { std.os.Libc } {
+    let now = std.perf.now_ns()
+    if !pace.dirty || (!pace.at_once && now < pace.drawn_at + FRAME_NS) { return }
+    // The new query at once, the rest with its result, or after the usual time.
+    if a.unsent && pace.at_once && a.paint_query() {
+        pace.at_once = false
+        pace.drawn_at = now
+        return
+    }
+    if !a.paint() { a.outcome = .Some(.Failed) }
+    pace.dirty = false
+    pace.at_once = false
+    pace.drawn_at = now
+}
+
+/// How long to sleep at most; -1 for until something happens.
+fn App.time_left(a: App, pace: Pace) -> i64 {
+    if a.tty.has_input() { return 0 }
+    let next: u64 = 0
+    let sooner: Vec<u64> = [
+        a.tty.deadline()
+        a.preview_deadline()
+        if pace.dirty { pace.drawn_at + FRAME_NS } else { 0 }
+        if a.is_spinning() { pace.spun_at + SPIN_NS } else { 0 }
+        if a.blocked_at > 0 && !a.s.waiting { a.blocked_at + WAIT_FEEDBACK_NS } else { 0 }
+    ]
+    for timer in pace.timers { sooner.push(timer.due) }
+    for due in sooner { if due > 0 && (next == 0 || due < next) { next = due } }
+    if next == 0 { return -1 }
+    let now = std.perf.now_ns()
+    if next > now { (next - now).to_i64() } else { 0 }
+}

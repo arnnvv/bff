@@ -1,0 +1,150 @@
+/// The variables fzf sets for the commands it starts.
+namespace bff.child
+
+@derive(Copy, Eq, Show)
+pub enum InputState { Enabled, Disabled, Hidden }
+
+/// Where a preview window is, inside its border.
+@derive(Copy, Eq, Show)
+pub struct Pane { pub lines: u64, pub columns: u64, pub top: u64, pub left: u64 }
+
+pub struct Vars {
+    pub query: Vec<u8> = []
+    pub action: str = ""
+    pub key: str = ""
+    pub idle_ms: u64 = 0
+    pub prompt: Vec<u8> = []
+    pub ghost: str = ""
+    pub pointer: str = ""
+    pub border_label: str = ""
+    pub list_label: str = ""
+    pub input_label: str = ""
+    pub header_label: str = ""
+    pub footer_label: str = ""
+    pub preview_label: str = ""
+    /// The list grows upwards, as in the default layout.
+    pub upwards: bool = true
+    /// Empty when `--nth` is not in use.
+    pub nth: str = ""
+    pub with_nth: str = ""
+    /// In raw mode, whether the current item matches.
+    pub raw: Option<bool> = .None
+    /// `char` or `word` while wrapping.
+    pub wrap: Option<str> = .None
+    pub input_state: InputState = .Enabled
+    pub total: u64 = 0
+    pub matched: u64 = 0
+    pub selected: u64 = 0
+    pub lines: u64 = 0
+    pub columns: u64 = 0
+    /// Position in the list from 1; 0 for an empty list.
+    pub position: u64 = 0
+    pub current: Option<Vec<u8>> = .None
+    pub click_header_line: u64 = 0
+    pub click_header_column: u64 = 0
+    pub click_header_word: Option<str> = .None
+    pub click_header_nth: Option<u64> = .None
+    pub click_footer_line: u64 = 0
+    pub click_footer_column: u64 = 0
+    pub click_footer_word: Option<str> = .None
+    pub preview: Option<Pane> = .None
+    /// For `--info-command`.
+    pub info: Option<str> = .None
+}
+
+/// `KEY=VALUE` words, without duplicates.
+pub struct Env { priv words: Vec<Vec<u8>> }
+
+/// Larger items could make every command fail to start, so they are left out.
+priv const MAX_CURRENT_ITEM: u64 = 65536
+
+/// Set only in some states, so a value from an enclosing finder must not show through.
+priv const OPTIONAL: [str; 18] = [
+    "FZF_CURRENT_ITEM", "FZF_NTH", "FZF_WITH_NTH", "FZF_RAW", "FZF_WRAP",
+    "FZF_CLICK_HEADER_WORD", "FZF_CLICK_HEADER_NTH", "FZF_CLICK_FOOTER_WORD",
+    "FZF_PREVIEW_LABEL", "FZF_PREVIEW_LINES", "FZF_PREVIEW_COLUMNS", "FZF_PREVIEW_TOP", "FZF_PREVIEW_LEFT",
+    "FZF_PREVIEW2_LABEL", "FZF_PREVIEW2_LINES", "FZF_PREVIEW2_COLUMNS", "FZF_PREVIEW2_TOP", "FZF_PREVIEW2_LEFT",
+]
+
+/// The environment bff was started with.
+pub fn Env.inherited() -> Env needs { std.sys.Env } {
+    Env { words: [word.view_of().to_vec() for word in std.os.environ_bytes()] }
+}
+
+priv fn Env.unset(mut env: Env, key: str) {
+    env.words.retain({ word => std.bytes.find_byte(word, 0, word.len(), '=') != key.len() || !std.bytes.starts_with(word, key) })
+}
+
+/// A value with a NUL can't be passed on by any system, so such a variable is left unset.
+pub fn Env.set(mut env: Env, key: str, value: [u8]) {
+    env.unset(key)
+    if std.bytes.find_byte_opt(value, 0) is .Some(_) { return }
+    let word = std.bytes.of_str(key)
+    word.push('=')
+    word.push_bytes(value)
+    env.words.push(word)
+}
+
+priv fn Env.set_number(mut env: Env, key: str, value: u64) { env.set(key, "$value") }
+
+priv fn Env.set_text(mut env: Env, key: str, value: Option<str>) {
+    if value is .Some(text) { env.set(key, text) }
+}
+
+/// The environment of a command. `for_preview` also sets `LINES` and `COLUMNS` to the preview's size.
+pub fn environment(vars: Vars, for_preview: bool) -> Env needs { std.sys.Env } {
+    let env = Env.inherited()
+    for key in OPTIONAL { env.unset(key) }
+    env.set("FZF_QUERY", vars.query)
+    env.set("FZF_ACTION", vars.action)
+    env.set("FZF_KEY", vars.key)
+    env.set_number("FZF_IDLE_TIME", vars.idle_ms / 1000)
+    env.set_number("FZF_IDLE_TIME_MS", vars.idle_ms)
+    env.set("FZF_PROMPT", vars.prompt)
+    env.set("FZF_GHOST", vars.ghost)
+    env.set("FZF_POINTER", vars.pointer)
+    env.set("FZF_BORDER_LABEL", vars.border_label)
+    env.set("FZF_LIST_LABEL", vars.list_label)
+    env.set("FZF_INPUT_LABEL", vars.input_label)
+    env.set("FZF_HEADER_LABEL", vars.header_label)
+    env.set("FZF_FOOTER_LABEL", vars.footer_label)
+    env.set("FZF_PREVIEW_LABEL", vars.preview_label)
+    env.set("FZF_DIRECTION", if vars.upwards { "up" } else { "down" })
+    if !vars.nth.is_empty() { env.set("FZF_NTH", vars.nth) }
+    if !vars.with_nth.is_empty() { env.set("FZF_WITH_NTH", vars.with_nth) }
+    if vars.raw is .Some(matches) { env.set("FZF_RAW", if matches { "1" } else { "0" }) }
+    env.set_text("FZF_WRAP", vars.wrap)
+    env.set("FZF_INPUT_STATE", match vars.input_state {
+        .Enabled => "enabled",
+        .Disabled => "disabled",
+        .Hidden => "hidden",
+    })
+    env.set_number("FZF_TOTAL_COUNT", vars.total)
+    env.set_number("FZF_MATCH_COUNT", vars.matched)
+    env.set_number("FZF_SELECT_COUNT", vars.selected)
+    env.set_number("FZF_LINES", vars.lines)
+    env.set_number("FZF_COLUMNS", vars.columns)
+    env.set_number("FZF_POS", vars.position)
+    if vars.current is .Some(item) {
+        if item.len() <= MAX_CURRENT_ITEM { env.set("FZF_CURRENT_ITEM", item) }
+    }
+    env.set_number("FZF_CLICK_HEADER_LINE", vars.click_header_line)
+    env.set_number("FZF_CLICK_HEADER_COLUMN", vars.click_header_column)
+    env.set_text("FZF_CLICK_HEADER_WORD", vars.click_header_word)
+    if vars.click_header_nth is .Some(n) { env.set_number("FZF_CLICK_HEADER_NTH", n) }
+    env.set_number("FZF_CLICK_FOOTER_LINE", vars.click_footer_line)
+    env.set_number("FZF_CLICK_FOOTER_COLUMN", vars.click_footer_column)
+    env.set_text("FZF_CLICK_FOOTER_WORD", vars.click_footer_word)
+    if vars.preview is .Some(pane) {
+        env.set_number("FZF_PREVIEW_LINES", pane.lines)
+        env.set_number("FZF_PREVIEW_COLUMNS", pane.columns)
+        env.set_number("FZF_PREVIEW_TOP", pane.top)
+        env.set_number("FZF_PREVIEW_LEFT", pane.left)
+        if for_preview {
+            env.set_number("LINES", pane.lines)
+            env.set_number("COLUMNS", pane.columns)
+        }
+    }
+    env.set_text("FZF_INFO", vars.info)
+    env
+}

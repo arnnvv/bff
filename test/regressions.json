@@ -1,0 +1,57 @@
+[
+  {
+    "name": "--nth .. alone means no --nth",
+    "options": [
+      [
+        "--nth",
+        ".."
+      ],
+      [
+        "--scheme=path"
+      ]
+    ],
+    "query": "x",
+    "records": [
+      " x",
+      "x/"
+    ]
+  },
+  {
+    "name": "accents that normalize.go writes as characters, not numbers",
+    "options": [],
+    "query": "a",
+    "records": [
+      "\u00e1\u00ba\u00af",
+      "\u00e1\u00ba\u00ad",
+      "\u00c3\u00a1",
+      "b"
+    ]
+  },
+  {
+    "name": "more than 30 marks in a row",
+    "options": [],
+    "query": "a\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081",
+    "records": [
+      "a\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081",
+      "\u00c3\u00a1\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081\u00cc\u0081"
+    ]
+  },
+  {
+    "name": "no vertical tab in \\s",
+    "options": [
+      [
+        "-d",
+        "\\s"
+      ],
+      [
+        "--nth",
+        "2"
+      ]
+    ],
+    "query": "b",
+    "records": [
+      "a\u000bb",
+      "a b"
+    ]
+  }
+]

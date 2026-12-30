@@ -1,0 +1,18 @@
+# Built programs
+/bff
+/test/bin/
+/bench/bin/
+__pycache__/
+.DS_Store
+
+# Downloads and generated data
+/ref/
+/test/.deps/
+/bench/data/
+/bench/rivals/
+/bench/.lock
+/bench/results/*.jsonl
+/bench/results/log.txt
+
+# Early experiments
+/spike/

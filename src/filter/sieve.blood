@@ -1,0 +1,188 @@
+/// Matching the input while it arrives, and keeping only the lines that match.
+namespace bff.filter
+
+/// How to print a line.
+pub struct Printer {
+    pub separator: u8
+    pub ansi: bool
+    pub accept_nth: Option<bff.fields.Template>
+    pub delimiter: bff.fields.Delimiter
+}
+
+/// Whether records are printed as they were read.
+priv fn Printer.is_plain(p: Printer) -> bool { p.accept_nth is .None && !p.ansi }
+
+/// Appends a record as it is printed. `index` is its number for templates.
+pub fn Printer.print(p: Printer, record: [u8], index: u64, mut out: Vec<u8>) {
+    if p.is_plain() {
+        out.push_bytes(record)
+    } else {
+        let line = if p.ansi { bff.ansi.strip(record) } else { record.to_vec() }
+        if p.accept_nth is .Some(template) {
+            line = std.bytes.of_str(bff.text.encode(bff.fields.strip_delimiter(template.render(line, p.delimiter, index), p.delimiter)))
+        }
+        out.push_bytes(line)
+    }
+    out.push(p.separator)
+}
+
+/// The matching lines of one chunk that have the same key: as they are printed, in order. `place` holds the number
+/// of the chunk and their offset in what is kept of it, or with `--tac` the complement of that.
+@derive(Copy, Eq, Ord)
+pub struct Entry { pub key: u64, pub place: u64 }
+
+/// The matching lines of a chunk start at `from` of a segment.
+@derive(Copy)
+pub struct Block { pub number: u64, pub segment: u64, pub from: u64 }
+
+/// What one thread has found. Each entry in the segments follows its length in 4 bytes.
+pub struct Found { pub entries: Vec<Entry>, pub segments: Vec<Vec<u8>>, pub blocks: Vec<Block> }
+
+/// Kept text is allocated in pieces of this size, so that it needn't move.
+priv const SEGMENT: u64 = 1 << 20
+
+pub struct Sieve { priv desk: bff.engine.Desk, priv found: Found, priv groups: Groups }
+
+/// The lines of one chunk by key. There are few keys, so this takes much less time than sorting the lines.
+priv struct Groups {
+    /// Open addressing: 1 plus the number of a group, or 0.
+    priv slots: Vec<u32>
+    /// Key, bytes and, in the end, where the next line goes.
+    priv groups: Vec<(u64, u64, u64)>
+    /// For each line its group and where it is.
+    priv lines: Vec<(u32, u32, u32)>
+    /// The lines as they are printed, if that isn't how they were read.
+    priv printed: Vec<u8>
+}
+
+/// The number of the group with this key.
+@overflow(wrap)
+priv fn Groups.of(mut g: Groups, key: u64) -> u32 {
+    let mask = g.slots.len() - 1
+    let at = (key * 0x9E37_79B9_7F4A_7C15) >> 40 & mask
+    while g.slots[at] != 0 {
+        let n = g.slots[at] - 1
+        if g.groups[n.to_u64()].0 == key { return n }
+        at = (at + 1) & mask
+    }
+    g.groups.push((key, 0, 0))
+    g.slots[at] = g.groups.len().to_u32()
+    g.slots[at] - 1
+}
+
+pub fn Sieve.new() -> Sieve { Sieve { desk: bff.engine.Desk.new(), found: Found { entries: [], segments: [], blocks: [] }, groups: Groups { slots: [], groups: [], lines: [], printed: [] } } }
+
+/// The matches in a chunk from record `first` on, in the order of the input.
+priv fn Sieve.matches(mut s: Sieve, chunk: bff.store.Chunk, search: bff.engine.Search, separator: u8, first: u64) -> Vec<bff.match.Hit> {
+    let tally = bff.match.Tally.new(std.u64.MAX)
+    let end = chunk.first + chunk.lines
+    if search.renders() {
+        let rendered = search.render(chunk, separator, mut s.desk.buffer)
+        s.desk.scratch.kept.start(0)
+        search.scan(rendered, rendered.raw(), separator, first, end, mut s.desk.scratch, std.u64.MAX, mut tally)
+    } else {
+        s.desk.scratch.kept.start(chunk.lines)
+        search.scan(chunk, chunk.raw(), separator, first, end, mut s.desk.scratch, std.u64.MAX, mut tally)
+    }
+    std.mem.take(mut tally.top.hits)
+}
+
+/// Calls `visit` with the original text, its place, the number and the key of each hit. `kept` may know the places.
+priv fn each_line(chunk: bff.store.Chunk, hits: [bff.match.Hit], kept: bff.match.Kept, search: bff.engine.Search, separator: u8, visit: |[u8], u64, u64, u64| -> ()) {
+    let text = chunk.raw()
+    // It lacks no hit, so it has nothing else if there are as many.
+    if kept.is_on && kept.places.len() == hits.len() && kept.lines.len() == hits.len() {
+        for i in 0..hits.len() {
+            let from = kept.places[i] >> 32
+            visit(text[from..kept.places[i] & 0xffff_ffff], from, kept.lines[i], hits[i].key)
+        }
+        return
+    }
+    let at: u64 = 1
+    let line = chunk.first
+    for hit in hits {
+        let index = search.index(hit.order)
+        at = bff.store.skip_records(text, at, index - line, chunk.end(), separator)
+        line = index
+        let end = bff.store.record_end(text, at, chunk.end(), separator)
+        visit(text[at..end], at, index, hit.key)
+        at = end + 1
+        line += 1
+    }
+}
+
+/// Sorts the lines that match into groups. Says how many bytes they need.
+priv fn Groups.fill(mut g: Groups, chunk: bff.store.Chunk, hits: [bff.match.Hit], kept: bff.match.Kept, search: bff.engine.Search, separator: u8, printer: Printer) -> u64 {
+    let size: u64 = 64
+    while size < 2 * hits.len() { size *= 2 }
+    g.slots = Vec.filled(size, 0u32)
+    g.groups.clear()
+    g.lines.clear()
+    g.printed.clear()
+    let total: u64 = 0
+    let from: u64 = 0
+    each_line(chunk, hits, kept, search, separator, { record, at, index, key =>
+        let n = g.of(key)
+        let length = record.len() + 1
+        if printer.is_plain() {
+            from = at
+        } else {
+            from = g.printed.len()
+            printer.print(record, index, mut g.printed)
+            length = g.printed.len() - from
+        }
+        g.lines.push((n, from.to_u32(), length.to_u32()))
+        g.groups[n.to_u64()].1 += length
+        total += length
+    })
+    total + 4 * g.groups.len()
+}
+
+/// Keeps what matches in chunk `number`, but only records from `first` on.
+pub fn Sieve.add(mut s: Sieve, number: u64, chunk: bff.store.Chunk, search: bff.engine.Search, separator: u8, first: u64, printer: Printer) {
+    let hits = s.matches(chunk, search, separator, first)
+    if hits.is_empty() { return }
+    let need = s.groups.fill(chunk, hits, s.desk.scratch.kept, search, separator, printer)
+    let last = s.found.segments.len()
+    if last == 0 || s.found.segments[last - 1].len() + need > SEGMENT {
+        s.found.segments.push(Vec.with_capacity(std.num.max(SEGMENT, need)))
+        last += 1
+    }
+    let out: Vec<u8> = std.mem.take(mut s.found.segments[last - 1])
+    let from = out.len()
+    s.found.blocks.push(Block { number, segment: last - 1, from })
+    out.resize_u8(from + need, 0)
+    let at = from
+    for n in 0..s.groups.groups.len() {
+        let (key, length, _) = s.groups.groups[n]
+        let place = (number << 32) | (at - from)
+        s.found.entries.push(Entry { key, place: if search.tac { std.u64.MAX - place } else { place } })
+        for i in 0u64..4 { out[at + i] = ((length >> (8 * i)) & 255).to_u8() }
+        s.groups.groups[n].2 = at + 4
+        at += 4 + length
+    }
+    let text = if printer.is_plain() { chunk.raw() } else { s.groups.printed.view_of() }
+    let count = s.groups.lines.len()
+    for i in 0..count {
+        let (n, start, length) = s.groups.lines[if search.tac { count - 1 - i } else { i }]
+        let to = s.groups.groups[n.to_u64()].2
+        let end = to + length.to_u64()
+        out.copy_from_slice(to, text, start.to_u64(), length.to_u64() - 1)
+        out[end - 1] = printer.separator
+        s.groups.groups[n.to_u64()].2 = end
+    }
+    s.found.segments[last - 1] = move out
+}
+
+/// Appends what matches in a chunk to `out` as it is printed, but only records from `first` on. Says whether anything does.
+pub fn Sieve.print(mut s: Sieve, chunk: bff.store.Chunk, search: bff.engine.Search, separator: u8, first: u64, printer: Printer, mut out: Vec<u8>) -> bool {
+    let hits = s.matches(chunk, search, separator, first)
+    each_line(chunk, hits, s.desk.scratch.kept, search, separator, { record, _, index, _ => printer.print(record, index, mut out) })
+    !hits.is_empty()
+}
+
+pub fn Sieve.finish(move s: Sieve) -> Found {
+    let Sieve { found, .. } = move s
+    found.entries.sort_unstable()
+    found
+}

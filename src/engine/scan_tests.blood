@@ -1,0 +1,110 @@
+/// The fast paths against the reference scorer, on random lines and queries.
+namespace bff.engine
+
+/// Several chunks, so that later ones meet a full heap.
+priv fn random_chunks(mut r: Random, letters: [str], separator: u8) -> Vec<bff.store.Chunk> {
+    let chunks: Vec<bff.store.Chunk> = []
+    // An endless input goes beyond 32 bits.
+    let first: u64 = if r.below(4) == 0 { (1u64 << 32) - 1 - r.below(500) } else { 0 }
+    for _ in 0..1 + r.below(4) {
+        let text: Vec<u8> = [separator]
+        let size = [0u64, 5, 20, 60, 200, 700][r.below(6)]
+        for _ in 0..1 + r.below(300) {
+            let length = if r.below(3000) == 0 { 40000 } else { r.below(size + 1) }
+            let plain = r.below(3) == 0
+            for _ in 0..length { text.push_str(if plain && r.below(8) != 0 { "x" } else { r.pick(letters) }) }
+            text.push(separator)
+        }
+        let chunk = bff.store.Chunk.new(move text, first, separator)
+        first += chunk.lines
+        chunks.push(chunk)
+    }
+    chunks
+}
+
+/// Which of the results differ, if any.
+priv fn check_seed(seed: u64) -> Option<str> {
+    let r = Random { state: seed * 7919 + 1 }
+    let letters = alphabet(r.below(6))
+    let config = random_config(mut r)
+    let separator: u8 = if config.read0 { '\0' } else { '\n' }
+    let query = random_query(mut r, letters)
+    let chunks = random_chunks(mut r, letters, separator)
+    let search = Search.new(std.bytes.of_str(query), config, [], config.separator(), 0, 0)
+    let total = chunks[chunks.len() - 1].first + chunks[chunks.len() - 1].lines
+    let from = if r.below(4) == 0 { chunks[0].first + r.below(total - chunks[0].first) } else { 0 }
+    let kept = [1u64, 7, 100, std.u64.MAX][r.below(4)]
+    let fast = bff.match.Tally.new(kept)
+    let slow = bff.match.Tally.new(kept)
+    let scratch = bff.match.Scratch.new()
+    let buffer: Vec<u8> = []
+    for chunk in chunks {
+        search.scan(chunk, chunk.text_in(mut buffer), separator, from, total, mut scratch, std.u64.MAX, mut fast)
+        let lines = bff.match.Lines { from: 1, to: chunk.end(), first: chunk.first, count: chunk.lines, is_ascii: false, reversed: config.tac, limit: std.u64.MAX }
+        let all = bff.match.Tally.new(std.u64.MAX)
+        search.scan_by_reference(chunk.text_in(mut buffer), lines, separator, true, mut bff.match.Kept.new(), mut all)
+        for hit in all.top.hits {
+            if search.index(hit.order) < from { continue }
+            slow.matched += 1
+            slow.top.push(hit)
+        }
+    }
+    let a = fast.top.sorted()
+    let b = slow.top.sorted()
+    if fast.matched == slow.matched && a == b { return .None }
+    let at: u64 = 0
+    while at < std.num.min(a.len(), b.len()) && a[at] == b[at] { at += 1 }
+    .Some("seed $seed query '$query' matched ${fast.matched} not ${slow.matched}, plan ${search.plan is .Some(_)}, kept $kept, rank $at: ${a.get_cloned(at)} not ${b.get_cloned(at)}")
+}
+
+test "the fast paths equal the reference" {
+    provide { std.tasks.PoolTasks } {
+        let seeds: Vec<u64> = [seed for seed in 0u64..400]
+        let results = std.tasks.par_map_dynamic<u64, Option<str>>(seeds, 4, { seed => check_seed(seed) })
+        let failures = ""
+        for result in results { if result is .Some(why) { failures.push("$why\n") } }
+        assert failures == ""
+    }
+}
+
+/// Each character with a case or an accent, alone and before a letter.
+priv fn special_lines() -> Vec<u8> {
+    let text: Vec<u8> = ['\n']
+    for c in 0x80u32..0x1f000 {
+        if c >= 0xd800 && c < 0xe000 || bff.text.lower(c) == c && bff.text.strip_accent(c) == c { continue }
+        for after in ["", "x", "X"] { text.push_str("${std.text.from_scalar(c)}$after\n") }
+    }
+    text
+}
+
+test "every character with a case or an accent" {
+    let chunk = bff.store.Chunk.new(special_lines(), 0, '\n')
+    let buffer: Vec<u8> = []
+    let scratch = bff.match.Scratch.new()
+    for case in [bff.query.Case.Smart, .Respect] {
+        for normalize in [true, false] {
+            for query in ["i", "I", "a", "k", "m", "s", "o", "2", "x", "é", "ø", "ǆ", "σ", "ɪ"] {
+                let config = Config { query: bff.query.Options { case, normalize } }
+                let search = Search.new(std.bytes.of_str(query), config, [], config.separator(), 0, 0)
+                scratch.reset()
+                let fast = bff.match.Tally.new(std.u64.MAX)
+                let slow = bff.match.Tally.new(std.u64.MAX)
+                search.scan(chunk, chunk.raw(), '\n', 0, chunk.lines, mut scratch, std.u64.MAX, mut fast)
+                // One line at a time, because one odd character hands the whole chunk to the reference.
+                let text = chunk.raw()
+                let at: u64 = 1
+                for index in 0..chunk.lines {
+                    let end = bff.store.record_end(text, at, chunk.end(), '\n')
+                    let single = bff.store.Chunk.new(text[at - 1..end + 1].to_vec(), index, '\n')
+                    search.scan(single, single.raw(), '\n', 0, chunk.lines, mut scratch, std.u64.MAX, mut slow)
+                    at = end + 1
+                }
+                let all = bff.match.Tally.new(std.u64.MAX)
+                let lines = bff.match.Lines { from: 1, to: chunk.end(), first: 0, count: chunk.lines, is_ascii: false, reversed: false, limit: std.u64.MAX }
+                search.scan_by_reference(chunk.text_in(mut buffer), lines, '\n', true, mut bff.match.Kept.new(), mut all)
+                assert fast.top.sorted() == all.top.sorted()
+                assert slow.top.sorted() == all.top.sorted()
+            }
+        }
+    }
+}

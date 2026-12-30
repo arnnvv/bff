@@ -1,0 +1,158 @@
+/// Ported from fzf's `ansi_test.go`; the last tests are bff's own.
+namespace bff.ansi
+
+priv fn i(n: u8) -> Color { .Indexed(n) }
+
+priv fn sgr(code: [u8], before: Style) -> Style {
+    let state = State { style: before }
+    state.apply(code)
+    state.style
+}
+
+/// One span as `start end fg bg bold`.
+priv fn spans(input: str, mut state: State) -> str {
+    let parsed = parse(input, mut state)
+    assert std.text.from_utf8_lossy(parsed.text) == "hello world"
+    let out = ""
+    for s in parsed.spans { out.push("${s.start} ${s.end} ${s.style.fg} ${s.style.bg} ${s.style.bold};") }
+    out
+}
+
+priv fn fresh(input: str) -> str {
+    let state = State {}
+    spans(input, mut state)
+}
+
+priv fn row(start: u64, end: u64, fg: Color, bg: Color, bold: bool) -> str { "$start $end $fg $bg $bold;" }
+
+test "extract color" {
+    assert fresh("hello world") == ""
+    assert fresh("\x1b[0mhello world") == ""
+    assert fresh("\x1b[1mhello world") == row(0, 11, .Default, .Default, true)
+    assert fresh("\x1b[1mhello \x1b[mw\x1b7o\x1b8r\x1b(Bl\x1b[2@d") == row(0, 6, .Default, .Default, true)
+    assert fresh("\x1b[1mhello \x1b[Kworld") == row(0, 11, .Default, .Default, true)
+    assert fresh("hello \x1b[34;45;1mworld") == row(6, 11, i(4), i(5), true)
+    assert fresh("hello \x1b[34;45;1mwor\x1b[34;45;1mld") == row(6, 11, i(4), i(5), true)
+    assert fresh("hello \x1b[34;45;1mwor\x1b[0mld") == row(6, 9, i(4), i(5), true)
+    assert fresh("hello \x1b[34;48;5;233;1mwo\x1b[38;5;161mr\x1b[0ml\x1b[38;5;161md")
+        == std.text.join([row(6, 8, i(4), i(233), true), row(8, 9, i(161), i(233), true), row(10, 11, i(161), .Default, false)], "")
+    assert fresh("hello \x1b[38;5;38;48;5;48;1mwor\x1b[38;5;48;48;5;38ml\x1b[0md")
+        == std.text.join([row(6, 9, i(38), i(48), true), row(9, 10, i(48), i(38), true)], "")
+}
+
+test "color carries over to the next line" {
+    let state = State {}
+    assert spans("hello \x1b[32;1mworld", mut state) == row(6, 11, i(2), .Default, true)
+    assert spans("hello world", mut state) == row(0, 11, i(2), .Default, true)
+    assert spans("hello \x1b[0;38;5;200;48;5;100mworld", mut state)
+        == std.text.join([row(0, 6, i(2), .Default, true), row(6, 11, i(200), i(100), false)], "")
+    assert state.style == Style { fg: i(200), bg: i(100) }
+}
+
+test "true colour and shell marks" {
+    let state = State {}
+    let color: Color = .Rgb { r: 180, g: 190, b: 254 }
+    assert spans("\x1b[1mhello \x1b[22;1;38:2:180:190:254mworld", mut state)
+        == std.text.join([row(0, 6, .Default, .Default, true), row(6, 11, color, .Default, true)], "")
+    assert spans("\x1b]133;A\x1b\\hello \x1b]133;C\x1b\\world", mut state) == row(0, 11, color, .Default, true)
+}
+
+/// From `TestNextAnsiEscapeSequence`; the results are those of fzf's reference expression.
+test "where codes start and end" {
+    for (input, plain) in [
+        ("椙\x1b[1m椙", "椙椙"), ("椙\x1b[1椙m椙", "椙1椙m椙"), ("\x1b椙", ""), ("椙\x08", ""), ("\n\x08", "\n\x08"), ("X\x08", ""), ("", ""),
+        ("\x1b]4;3;rgb:aa/bb/cc\x07 ", " "), ("\x1b]4;3;rgb:aa/bb/cc\x1b\\ ", " "),
+        ("\x1b[38;5;81m\x1b[01;31m\x1b[Kkernel/\x1b[0m\x1b[38:5:81mbpf/\x1b[m\x1b[K", "kernel/bpf/"),
+        ("a\x0eb\x0fc", "abc"), ("end\x1b", "end\x1b"),
+    ] {
+        assert std.text.from_utf8_lossy(strip(input)) == plain
+        let state = State {}
+        assert parse(input, mut state).text == strip(input)
+    }
+}
+
+/// From `TestAnsiCodeStringConversion`, `TestInterpretCodeUnderlineStyles` and
+/// `TestInterpretCodeUnderlineColor`, as styles instead of codes.
+test "what each parameter does" {
+    let blue = Style { fg: i(4), bg: i(4) }
+    let none = Style {}
+    for (code, before, after) in [
+        ("\x1b[m", Style { blink: true }, none), ("\x1b[0m", blue, none), ("\x1b[;m", blue, none), ("\x1b[;;m", blue, none),
+        ("\x1b[31m", none, Style { fg: i(1) }), ("\x1b[41m", none, Style { bg: i(1) }),
+        ("\x1b[92m", none, Style { fg: i(10) }), ("\x1b[102m", none, Style { bg: i(10) }),
+        ("\x1b[31m", blue, Style { fg: i(1), bg: i(4) }),
+        ("\x1b[1;2;31m", Style { fg: i(2), reverse: true }, Style { fg: i(1), bold: true, dim: true, reverse: true }),
+        ("\x1b[38;5;100;48;5;200m", none, Style { fg: i(100), bg: i(200) }),
+        ("\x1b[38:5:100:48:5:200m", none, Style { fg: i(100), bg: i(200) }),
+        ("\x1b[48;5;100;38;2;10;20;30;1m", none, Style { fg: .Rgb { r: 10, g: 20, b: 30 }, bg: i(100), bold: true }),
+        ("\x1b[4m", none, Style { underline: .Single }), ("\x1b[4:0m", none, none), ("\x1b[4:1m", none, Style { underline: .Single }),
+        ("\x1b[4:2;31m", none, Style { underline: .Double, fg: i(1) }), ("\x1b[4:3m", none, Style { underline: .Curly }),
+        ("\x1b[4:4m", none, Style { underline: .Dotted }), ("\x1b[4:5m", none, Style { underline: .Dashed }),
+        ("\x1b[4;2m", none, Style { underline: .Single, dim: true }),
+        ("\x1b[4;58;5;100m", none, Style { underline: .Single, underline_color: i(100) }),
+        ("\x1b[58:2:255:0:0;38:2:0:255:0m", none, Style { underline_color: .Rgb { r: 255, g: 0, b: 0 }, fg: .Rgb { r: 0, g: 255, b: 0 } }),
+        ("\x1b[59m", Style { fg: i(1), underline_color: i(100) }, Style { fg: i(1) }),
+    ] {
+        assert sgr(code, before) == after
+    }
+}
+
+priv fn link_after(code: [u8]) -> Option<Link> {
+    let state = State {}
+    state.apply(code)
+    state.link
+}
+
+test "links hold no control characters" {
+    assert link_after(b"\x1b]8;id=1;https://x.com\x1b\\") == .Some(Link { uri: "https://x.com", params: "id=1" })
+    assert link_after("\x1b]8;;file:///tmp/파일\x07") is .Some(_)
+    assert link_after(b"\x1b]8;;https://x.com\x18\rFAKE\x1b\\") is .None
+    assert link_after(b"\x1b]8;id=\x1b[5n;https://x.com\x1b\\") is .None
+    assert link_after("\x1b]8;;https://x.com\u{9b}5n\x07") is .None
+    assert link_after(b"\x1b]8;;https://x.com\x7f\x07") is .None
+    assert link_after(b"\x1b]8;;https://x.com\x9b5n\x07") is .None
+    let state = State {}
+    let parsed = parse("a\x1b]8;;x:y\x1b\\bc\x1b]8;;\x1b\\d", mut state)
+    assert std.text.from_utf8_lossy(parsed.text) == "abcd"
+    assert parsed.spans == [Span { start: 1, end: 3, style: Style {}, link: .Some(0) }].to_vec()
+    assert state.link is .None
+}
+
+/// Column, width and text of each cell.
+priv fn drawn(text: [u8]) -> str {
+    std.text.join(["${c.column}:${c.width}:${std.text.from_utf8_lossy(text[c.start..c.end])}" for c in cells(text, 8)], " ")
+}
+
+test "clusters and widths" {
+    assert drawn("aé") == "0:1:a 1:1:é"
+    assert drawn("日本x") == "0:2:日 2:2:本 4:1:x"
+    assert drawn("e\u{301}x") == "0:1:e\u{301} 1:1:x"
+    assert drawn("👨‍👩‍👧x") == "0:2:👨‍👩‍👧 2:1:x"
+    assert drawn("a\tb") == "0:1:a 1:7:\t 8:1:b"
+    assert drawn("a\x07\x1b\u{9b}b") == "0:1:a 1:1:b"
+    assert [c.glyph for c in cells("\r\n", 8)] == [Glyph.Return, Glyph.Newline].to_vec()
+    assert [c.glyph for c in cells(b"\xff\x9b", 8)] == [Glyph.Invalid, Glyph.Invalid].to_vec()
+    assert cells_within("日本", 0, 3, 8).len() == 1
+    assert width("\t", 3, 8) == 5
+}
+
+/// Pseudo-random mixtures of the bytes that matter, checked for what may reach the terminal.
+test "no control character is ever drawn" {
+    let parts: [str; 20] = ["\x1b", "[", "]", "8;", ";", "m", "31", "\x07", "\x08", "\\", "a", "é", "日", "\u{9b}", "\u{202e}", "\u{301}", "\t", "\r", "\x7f", "P"]
+    let seed: u64 = 1
+    let state = State {}
+    for _ in 0..20_000 {
+        let input: Vec<u8> = []
+        for _ in 0..12 {
+            seed = (seed * 48271) % 2147483647
+            if seed % 23 == 0 { input.push((seed / 23 % 256).to_u8()) } else { input.push_str(parts[seed / 23 % 20]) }
+        }
+        let parsed = parse(input, mut state)
+        assert parsed.text == strip(input)
+        for cell in cells(parsed.text, 8) {
+            if cell.glyph != .Text { continue }
+            for at in cell.start..cell.end { assert std.text.term_hazard_at(parsed.text, at) is .None }
+        }
+        for span in parsed.spans { assert span.start < span.end && span.end <= parsed.text.len() }
+    }
+}

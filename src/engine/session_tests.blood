@@ -1,0 +1,407 @@
+namespace bff.engine
+
+/// A session fed with `text` through a pipe.
+priv fn open(text: str, move config: Config) -> Session needs { std.sys.Threads, std.os.Libc, terminal.TermWakeSys } fails { std.sys.IoError, std.os.Errno } {
+    let (from, to) = std.os.unix_pair()?
+    std.os.write_all(to, std.bytes.of_str(text)) ?? ()
+    std.os.close_quiet(move to)
+    let input = std.os.into_raw(move from)
+    let s = Session.open(move config, .None)?
+    let fed = try s.feed_fd(input, true, '\n', false)
+    assert fed is .Ok
+    s
+}
+
+priv fn wait_read(mut s: Session) -> View {
+    loop {
+        let view = s.wait_current()
+        if !view.reading { return view }
+        s.wait_newer(1_000_000_000)
+    }
+}
+
+priv fn listed(mut s: Session, view: View) -> str {
+    let out = ""
+    let ids: Vec<ItemId> = []
+    s.each_match(view, { id => ids.push(id) })
+    for id in ids { out.push("${std.text.from_utf8_lossy(s.original(id))} ") }
+    out
+}
+
+test "a session" {
+    provide { std.sys.Threads.Live, std.os.Libc, terminal.TermWakeSys } {
+        let s = open("head\nabz\nab\nzab\nx", Config { header_lines: 1 })?
+        let view = wait_read(mut s)
+        assert view.total == 4
+        assert view.matched == 4
+        assert view.current
+        assert listed(mut s, view) == "abz ab zab x "
+        s.search(b"ab")
+        view = s.wait_current()
+        assert view.query_rev == 1
+        assert view.matched == 3
+        assert listed(mut s, view) == "ab abz zab "
+        assert s.at(view, 0) == .Some(ItemId { index: 2 })
+        assert s.at(view, 3) is .None
+        assert s.rank_of(view, ItemId { index: 3 }) == .Some(2)
+        assert s.display_matched(ItemId { index: 3 }).1 == [Span { start: 1, end: 3 }]
+        assert s.header_lines() == [std.bytes.of_str("head")]
+        s.exclude([ItemId { index: 1 }])
+        view = s.wait_current()
+        assert listed(mut s, view) == "ab zab "
+        s.set_header_lines(2)
+        s.restore_excluded()
+        view = s.wait_current()
+        assert view.total == 3
+        assert s.header_lines().len() == 2
+        s.close()
+    }
+}
+
+/// Raw, so that a failure can leave them open.
+priv fn open_pipe() -> (i32, i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let (from, to) = std.os.unix_pair()?
+    (std.os.into_raw(move from), std.os.into_raw(move to))
+}
+
+/// Text to write in pieces, with pauses.
+priv struct Writer { priv text: Vec<u8>, priv to: std.os.Fd, priv seed: u64 }
+
+priv fn Writer.run(move w: Writer) needs { std.os.Libc } {
+    let Writer { text, to, seed } = move w
+    let r = Random { state: seed }
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(at + 1 + r.below(if r.below(4) == 0 { 500 } else { 100_000 }), text.len())
+        std.os.write_all(to, text.view_of()[at..end]) ?? ()
+        at = end
+        if r.below(4) == 0 {
+            let until = std.perf.now_ns() + r.below(6_000_000)
+            while std.perf.now_ns() < until { }
+        }
+    }
+    std.os.close_quiet(move to)
+}
+
+/// What is wrong with a view, by the reference scorer.
+priv fn fault_of(mut s: Session, view: View, text: [u8], starts: [u64], deep: bool) -> Option<str> {
+    // A view can be empty because the header isn't complete.
+    let first = std.num.min(s.shown.first, starts.len() - 1)
+    let separator = s.config.separator()
+    let hits = std.sync.Shared.with<Search, Vec<bff.match.Hit>>(s.shown.search, { search: Search =>
+        let tally = bff.match.Tally.new(std.u64.MAX)
+        let shown: Vec<u8> = []
+        let buffer: Vec<u8> = []
+        let source = text
+        let from = starts[first]
+        let to = starts[first + view.total]
+        if search.renders() {
+            let raw: Vec<u8> = [separator]
+            raw.push_bytes(text[from..to])
+            let rendered = search.render(bff.store.Chunk.new(move raw, first, separator), separator, mut buffer)
+            shown.push_bytes(rendered.text_in(mut buffer))
+            source = shown.view_of()
+            from = 1
+            to = rendered.end()
+        }
+        let lines = bff.match.Lines { from, to, first, count: view.total, is_ascii: false, reversed: search.tac, limit: std.u64.MAX }
+        search.scan_by_reference(source, lines, separator, true, mut bff.match.Kept.new(), mut tally)
+        tally.top.sorted()
+    })
+    if hits.len() != view.matched { return .Some("matched ${view.matched} not ${hits.len()} of ${view.total} from $first") }
+    for rank in 0..if deep { hits.len() } else { std.num.min(hits.len(), 256) } {
+        let index = std.sync.Shared.with<Search, u64>(s.shown.search, { search: Search => search.index(hits[rank].order) })
+        if s.at(view, rank) != .Some(ItemId { index }) { return .Some("rank $rank of ${view.total} is ${s.at(view, rank)} not $index") }
+    }
+    .None
+}
+
+priv fn random_text(mut r: Random, letters: [str]) -> Vec<u8> {
+    let text: Vec<u8> = []
+    let size = [100u64, 5_000, 70_000, 200_000][r.below(4)]
+    let longest = [4u64, 30, 120][r.below(3)]
+    while text.len() < size {
+        for _ in 0..r.below(longest) { text.push_str(r.pick(letters)) }
+        text.push('\n')
+    }
+    text
+}
+
+/// Types, erases and changes options while the input arrives.
+priv fn try_session(seed: u64) -> Option<str> needs { std.sys.Threads, std.os.Libc, terminal.TermWakeSys } fails { std.sys.IoError, std.os.Errno } {
+    let r = Random { state: seed * 104729 + 3 }
+    let letters = alphabet([0u64, 1, 2, 3, 5, 6][r.below(6)])
+    let text = random_text(mut r, letters)
+    let starts: Vec<u64> = [0]
+    for i in 0..text.len() { if text[i] == '\n' { starts.push(i + 1) } }
+    let config = random_config(mut r)
+    config.read0 = false
+    config.threads = [1u64, 3, 8][r.below(3)]
+    if r.below(5) == 0 { config.tail = 1 + r.below(3000) }
+    if r.below(6) == 0 { config.ansi = true }
+    if r.below(2) == 0 { config.raw_chunks = r.below(3) }
+    if r.below(4) == 0 { config.header_lines = r.below(200) }
+    let (from, to) = open_pipe()?
+    let s = Session.open(move config, .None)?
+    let fed = try s.feed_fd(from, true, '\n', false)
+    assert fed is .Ok
+    let writer = Writer { text: text.clone(), to: std.os.from_raw(to), seed: seed + 77 }
+    match move std.sys.Thread.spawn(move writer, { move w: Writer => w.run() }) {
+        .Ok(thread) => {
+            let query = ""
+            let fault: Option<str> = .None
+            let steps: u64 = 0
+            let types = r.below(3) == 0
+            while fault is .None {
+                let action = if types { r.below(11) } else { r.below(20) }
+                if action < 9 { query.push(r.pick(letters)) } else if action < 11 { query = "" } else if action < 12 { query = random_query(mut r, letters) }
+                if action < 12 { s.search(std.bytes.of_str(query)) }
+                if action == 12 { s.toggle_sort() }
+                if action == 13 && s.shown.total > 0 { s.exclude([ItemId { index: s.shown.first + r.below(s.shown.total) }]) }
+                if action == 14 { s.set_nth(if r.below(2) == 0 { [] } else { [bff.fields.Range { first: 1, last: 1 }] }) }
+                if action == 15 { s.restore_excluded() }
+                if action == 16 && s.config.header_lines > 0 { s.set_header_lines(r.below(200)) }
+                // Often type on without a look.
+                if r.below(3) == 0 { continue }
+                let view = if r.below(2) == 0 { s.wait_current() } else { s.view() }
+                if view.current && view.query_rev != s.query_rev { fault = .Some("a stale view is current") }
+                steps += 1
+                if fault is .None && (steps % 4 == 0 || !view.reading) { fault = fault_of(mut s, view, text, starts, r.below(4) == 0) }
+                if !view.reading && steps > (if types { 40 } else { 12 }) {
+                    let last = s.wait_current()
+                    let body = (starts.len() - 1).saturating_sub(s.config.header_lines)
+                    let expected = if s.config.tail > 0 { std.num.min(s.config.tail, body) } else { body }
+                    if !last.current || last.query_rev != s.query_rev || last.total != expected { fault = .Some("ends with $last") }
+                    break
+                }
+            }
+            s.close()
+            std.sys.Thread.join<()>(move thread)
+            if fault is .Some(what) { .Some("seed $seed query '$query': $what") } else { .None }
+        },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            arg.run()
+            s.close()
+            .Some("no thread")
+        },
+    }
+}
+
+priv struct SeedRange { priv first: u64, priv step: u64 }
+
+test "queries while the input arrives" {
+    provide { std.sys.Threads.Live, std.os.Libc, terminal.TermWakeSys } {
+        // Several sessions at once are faster, and get in each other's way.
+        let threads: Vec<std.sys.Thread<str>> = Vec.new_linear<std.sys.Thread<str>>()
+        for first in 0u64..6 {
+            match move std.sys.Thread.spawn(SeedRange { first, step: 6 }, { move range: SeedRange =>
+                let faults = ""
+                let seed = range.first
+                while seed < 60 {
+                    let fault = try { try_session(seed)? } catch { _ => .Some("seed $seed: no session") }
+                    if fault is .Some(what) { faults.push("$what\n") }
+                    seed += range.step
+                }
+                faults
+            }) {
+                .Ok(t) => threads.push_linear(move t),
+                .Err(_) => { assert false },
+            }
+        }
+        let faults = ""
+        threads.drain_with({ move t => faults.push(std.sys.Thread.join<str>(move t)) })
+        assert faults == ""
+    }
+}
+
+test "packed input" {
+    provide { std.sys.Threads.Live, std.os.Libc, terminal.TermWakeSys } {
+        let text: Vec<u8> = []
+        let starts: Vec<u64> = [0]
+        let r = Random { state: 5 }
+        while text.len() < 1_500_000 {
+            text.push_str("home/user/project/src/module${starts.len()}/${r.below(100000)}/main${r.below(50)}.rs\n")
+            starts.push(text.len())
+        }
+        let (from, to) = open_pipe()?
+        let s = Session.open(Config { raw_chunks: 4 }, .None)?
+        s.search(b"module77 99")
+        let fed = try s.feed_fd(from, true, '\n', false)
+        assert fed is .Ok
+        let writer = std.os.from_raw(to)
+        std.os.write_all(writer, text) ?? ()
+        std.os.close_quiet(move writer)
+        let view = wait_read(mut s)
+        assert view.total == starts.len() - 1
+        // Idle search threads do that.
+        let deadline = std.perf.now_ns() + 10_000_000_000
+        while std.sync.Shared.with<bff.store.Store, u64>(s.shown.store, { x: bff.store.Store => x.unpacked() }) > 0 {
+            assert std.perf.now_ns() < deadline
+        }
+        for query in ["module77 99", "module77 999", "module77 9999", "'7777 main9", "^home rs$"] {
+            s.search(std.bytes.of_str(query))
+            view = s.wait_current()
+            assert fault_of(mut s, view, text, starts, false) == .None
+        }
+        let last = ItemId { index: view.total - 1 }
+        assert s.original(last) == text.view_of()[starts[view.total - 1]..text.len() - 1].to_vec()
+        s.close()
+    }
+}
+
+test "an open input stops nothing" {
+    provide { std.sys.Threads.Live, std.os.Libc, terminal.TermWakeSys } {
+        let (from, to) = open_pipe()?
+        let (from2, to2) = open_pipe()?
+        let s = Session.open(Config {}, .None)?
+        let first = try s.feed_fd(from, true, '\n', false)
+        assert first is .Ok
+        s.search(b"a")
+        // The first reader still waits for its input, and so does the second one in the end.
+        let second = try s.feed_fd(from2, true, '\n', false)
+        assert second is .Ok
+        assert s.view().reading
+        s.close()
+        std.os.close_quiet(std.os.from_raw(to))
+        std.os.close_quiet(std.os.from_raw(to2))
+    }
+}
+
+test "exclusions end with their input" {
+    provide { std.sys.Threads.Live, std.os.Libc, terminal.TermWakeSys } {
+        let (from, to_raw) = open_pipe()?
+        let s = open("x1\nx2\nx3\n", Config {})?
+        let _ = wait_read(mut s)
+        s.exclude([ItemId { index: 0 }])
+        let fed = try s.feed_fd(from, true, '\n', false)
+        assert fed is .Ok
+        let to = std.os.from_raw(to_raw)
+        // Before the new input has a record, the old one stays as it was.
+        let view = s.wait_current()
+        assert view.input_rev == 1
+        assert listed(mut s, view) == "x2 x3 "
+        std.os.write_all(to, b"keep1\nkeep2\n") ?? ()
+        std.os.close_quiet(move to)
+        view = wait_read(mut s)
+        assert view.input_rev == 2
+        assert listed(mut s, view) == "keep1 keep2 "
+        s.close()
+    }
+}
+
+test "a held input takes over when it is complete" {
+    provide { std.sys.Threads.Live, std.os.Libc, terminal.TermWakeSys } {
+        let (from, to_raw) = open_pipe()?
+        let s = open("a1\na2\nb3\n", Config {})?
+        let _ = wait_read(mut s)
+        s.exclude([ItemId { index: 0 }])
+        let fed = try s.feed_fd(from, true, '\0', true)
+        assert fed is .Ok
+        let to = std.os.from_raw(to_raw)
+        // More than a chunk, so that some of it is ready long before the end.
+        let text: Vec<u8> = []
+        for i in 0u64..20_000 { text.push_str("a\n$i\0") }
+        std.os.write_all(to, text) ?? ()
+        s.search(b"a")
+        let view = s.wait_current()
+        assert view.input_rev == 1
+        assert view.reading
+        assert !view.current
+        assert listed(mut s, view) == "a2 "
+        std.os.close_quiet(move to)
+        view = wait_read(mut s)
+        assert view.input_rev == 2
+        assert view.total == 20_000
+        assert view.matched == 20_000
+        // Its records end with NUL, unlike those before.
+        assert s.original(ItemId { index: 7 }) == std.bytes.of_str("a\n7")
+        s.close()
+    }
+}
+
+test "--tail forgets old records while nobody looks" {
+    provide { std.sys.Threads.Live, std.os.Libc, terminal.TermWakeSys } {
+        let (from, to_raw) = open_pipe()?
+        let s = Session.open(Config { tail: 100 }, .None)?
+        let fed = try s.feed_fd(from, true, '\n', false)
+        assert fed is .Ok
+        let to = std.os.from_raw(to_raw)
+        let text: Vec<u8> = []
+        for i in 0u64..20_000 { text.push_str("line$i\n") }
+        std.os.write_all(to, text) ?? ()
+        let view = s.wait_current()
+        while view.first + view.total < 20_000 {
+            s.wait_newer(1_000_000_000)
+            view = s.view()
+        }
+        assert view.first == 19_900
+        for _ in 0..50 { std.os.write_all(to, text) ?? () }
+        std.os.close_quiet(move to)
+        std.sync.Shared.with<Core, ()>(s.core, { c: Core =>
+            let deadline = std.perf.now_ns() + 10_000_000_000
+            while c.state.with({ mut state: State => state.answer.reading }) { assert std.perf.now_ns() < deadline }
+            c.state.with { mut state: State =>
+                std.sync.Shared.with<bff.store.Store, ()>(state.store, { store: bff.store.Store =>
+                    let total = store.snapshot().total
+                    // The first chunk stays, for `--header-lines`.
+                    assert store.record(0) is .Some(_)
+                    assert store.record(20_000) is .None
+                    assert store.record(total - 30_000) is .None
+                    assert store.record(total - 100) is .Some(_)
+                })
+            }
+        })
+        // The old view still has its records.
+        assert s.at(view, 0) == .Some(ItemId { index: 19_900 })
+        assert s.original(ItemId { index: 19_900 }) == std.bytes.of_str("line19900")
+        let last = wait_read(mut s)
+        assert last.first == 51 * 20_000 - 100
+        assert last.total == 100
+        s.close()
+    }
+}
+
+test "too many threads" {
+    provide { std.sys.Threads.Live, std.os.Libc, terminal.TermWakeSys } {
+        let s = open("a\nb\n", Config { threads: 1u64 << 31 })?
+        hire(s.core, std.u64.MAX)
+        let threads = std.sync.Shared.with<Core, u64>(s.core, { c: Core => c.crew.with { mut all: Vec<std.sys.Thread<()>> => all.len_linear() } })
+        assert threads > 1
+        assert threads <= 4 * std.os.cpu_count()
+        s.search(b"b")
+        assert wait_read(mut s).matched == 1
+        s.close()
+    }
+}
+
+test "answers that come back from memory" {
+    provide { std.sys.Threads.Live, std.os.Libc, terminal.TermWakeSys } {
+        let s = open("abz\nab\nzab\nx", Config {})?
+        let _ = wait_read(mut s)
+        for _ in 0..3 {
+            for (query, expected) in [("a", "ab abz zab "), ("ab", "ab abz zab "), ("abz", "abz "), ("ab", "ab abz zab "), ("", "abz ab zab x ")] {
+                s.search(std.bytes.of_str(query))
+                let view = s.wait_current()
+                assert view.current
+                assert listed(mut s, view) == expected
+            }
+        }
+        // More of them than are kept.
+        for i in 0u64..100 { s.search(std.bytes.of_str("a$i")); assert s.wait_current().matched == 0 }
+        s.search(b"ab")
+        let _ = s.wait_current()
+        // Options change what the same query means.
+        s.exclude([ItemId { index: 1 }])
+        s.search(b"ab")
+        let view = s.wait_current()
+        assert listed(mut s, view) == "abz zab "
+        s.toggle_sort()
+        s.restore_excluded()
+        s.search(b"a")
+        s.search(b"ab")
+        view = s.wait_current()
+        assert listed(mut s, view) == "abz ab zab "
+        s.close()
+    }
+}

@@ -1,0 +1,69 @@
+/// The arguments, and the value given with `--name=value` if any.
+namespace bff.cli
+
+pub struct Arguments {
+    priv words: Vec<std.bytes.Bytes>
+    priv at: u64
+    /// Whoever reads it takes it; if it is still there afterwards the option takes no value.
+    priv value: Option<Vec<u8>>
+}
+
+priv fn starts_option(word: [u8]) -> bool { word.starts_with(b"-") || word.starts_with(b"+") }
+
+priv fn utf8(bytes: [u8]) -> str fails { Usage } {
+    std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => fail Usage { message: "not valid UTF-8: ${std.text.from_utf8_lossy(bytes)}" },
+    }
+}
+
+/// The value of an option: what follows `=`, or else the next argument.
+pub fn Arguments.bytes(mut a: Arguments, message: str) -> Vec<u8> fails { Usage } {
+    if std.mem.take(mut a.value) is .Some(value) { return value }
+    if a.at + 1 >= a.words.len() { fail bad(message) }
+    a.at += 1
+    a.words[a.at].view_of().to_vec()
+}
+
+pub fn Arguments.text(mut a: Arguments, message: str) -> str fails { Usage } { utf8(a.bytes(message)?)? }
+
+/// Only the first line: signs have to fit in one.
+pub fn Arguments.line(mut a: Arguments, message: str) -> str fails { Usage } { a.text(message)?.split("\n")[0].clone() }
+
+/// The value of an option that can go without one, unless the next argument is an option too.
+pub fn Arguments.optional(mut a: Arguments) -> Option<str> fails { Usage } {
+    let has_next = a.at + 1 < a.words.len() && !starts_option(a.words[a.at + 1])
+    if a.value is .None && !has_next { return .None }
+    .Some(a.text("")?)
+}
+
+pub fn Arguments.number(mut a: Arguments, message: str) -> i64 fails { Usage } {
+    let text = a.text(message)?
+    if bff.fields.parse_int(text) is .Some(n) { n } else { fail bad(message) }
+}
+
+/// A number if one follows, and otherwise `usual`.
+pub fn Arguments.optional_number(mut a: Arguments, usual: i64) -> i64 fails { Usage } {
+    let next = a.at + 1
+    let has_number = next < a.words.len() && !a.words[next].is_empty() && std.text.is_ascii_digit(a.words[next].byte(0))
+    if a.value is .None && !has_number { return usual }
+    integer(a.text("")?)?
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let stat = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    stat is .Ok(found) && found.kind is .Dir
+}
+
+/// The value and all directories that follow it.
+pub fn Arguments.directories(mut a: Arguments) -> Vec<str> needs { std.sys.Fs } fails { Usage } {
+    let dirs: Vec<str> = []
+    if std.mem.take(mut a.value) is .Some(value) { dirs.push(utf8(value)?) }
+    while a.at + 1 < a.words.len() {
+        let next = utf8(a.words[a.at + 1])?
+        if !is_dir(next) { break }
+        dirs.push(next)
+        a.at += 1
+    }
+    if dirs.is_empty() { fail bad("no directory specified") }
+    dirs
+}
