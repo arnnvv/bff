@@ -10,18 +10,22 @@ vim "$(bff --preview 'cat {}')"
 
 It's meant to stand in for [fzf](https://github.com/junegunn/fzf). It takes fzf's options, reads your `FZF_*` settings and ranks results the same way. A few things are missing, so read [what's different](#whats-different-from-fzf) before you switch.
 
-## Building it
+## Installing it
 
-There are no binaries to download yet. You need Blood 0.0.26:
+```sh
+curl -fsSL https://raw.githubusercontent.com/arnnvv/bff/main/install.sh | sh
+```
+
+This puts `bff` in `~/.local/bin`. To put it somewhere else, set `BFF_BIN` for the script: `... | BFF_BIN=/usr/local/bin sh`. Run it again to update, and delete the file to uninstall.
+
+There are builds for macOS 15 or later and for any Linux, on both ARM and Intel. On Windows, use WSL. The Intel Mac build hasn't been tried on a real machine yet.
+
+To build it yourself you need Blood 0.0.26:
 
 ```sh
 cd src
 blood build --release --opt s --lto full bff.main -o ../bff
 ```
-
-Then put `bff` somewhere in your `PATH`.
-
-bff has only been tested on one Apple Silicon Mac. Linux should work, but nobody has tried it. Windows isn't supported.
 
 ## Using it in place of fzf
 

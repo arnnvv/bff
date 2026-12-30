@@ -106,7 +106,7 @@ Set before the build, from rival numbers in low power mode (`research/11`). READ
 ## Open risks
 
 1. Blood is pre-alpha. Pin 0.0.26 and upgrade deliberately.
-2. Linux, tmux, ssh, bash 4 and later, and real terminal apps are untested; everything ran in an emulated terminal on one Mac.
+2. On Linux the tests passed in a Debian container (ARM fully, Intel only `--filter`, emulated). tmux, ssh, real terminal apps and Intel Macs are untested; everything ran in an emulated terminal.
 3. fzf's own Ruby tests were not run: they need tmux.
 4. Memory with 2M lines rose from 70 to 95 MB when longer queries began to reuse the lines that the last one found (`engine/blocks.blood`). `MOST_KEPT` sets the balance: 1 MB gives 74 MB of memory and 10 ms for a burst, 8 MB gives 95 MB and 4 ms.
 5. One very long line is still scanned and highlighted without a chance to cancel: with a 100 MB line, a key and then Esc take about a second (fzf: 1.3 s).
