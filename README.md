@@ -91,4 +91,4 @@ These are medians of a few runs, so don't read much into small gaps. The [full r
 
 ## License
 
-bff is [MIT licensed](LICENSE). Its shell scripts are adapted from fzf, which is MIT licensed too. See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+bff is [MIT licensed](LICENSE). Its shell scripts are adapted from fzf, which is MIT licensed too. [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) lists that and the other code and data in bff.

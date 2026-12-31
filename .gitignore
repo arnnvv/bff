@@ -2,6 +2,7 @@
 /bff
 /test/bin/
 /bench/bin/
+/dist/
 __pycache__/
 .DS_Store
 
