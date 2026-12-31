@@ -12,11 +12,19 @@ It's meant to stand in for [fzf](https://github.com/junegunn/fzf). It takes fzf'
 
 ## Installing it
 
+With Homebrew:
+
+```sh
+brew install arnnvv/tap/bff
+```
+
+Without it:
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/arnnvv/bff/main/install.sh | sh
 ```
 
-This puts `bff` in `~/.local/bin`. To put it somewhere else, set `BFF_BIN` for the script: `... | BFF_BIN=/usr/local/bin sh`. Run it again to update, and delete the file to uninstall.
+The script puts `bff` in `~/.local/bin`. To put it somewhere else, set `BFF_BIN` for the script: `... | BFF_BIN=/usr/local/bin sh`. Run it again to update, and delete the file to uninstall.
 
 There are builds for macOS 15 or later and for any Linux, on ARM and on Intel or AMD. On Windows, use WSL. The Intel Mac build hasn't been tried on a real machine yet.
 
