@@ -64,6 +64,12 @@ The tables in `src/text/tables.blood` and in Blood's library are made from Unico
 
 Only the Linux builds contain musl. Its notice is in the Linux downloads, taken from the copy they were built with.
 
+## GCC
+
+<https://gcc.gnu.org>
+
+The Linux builds also contain a few small arithmetic routines from GCC's support library, libgcc. Its [runtime library exception](https://www.gnu.org/licenses/gcc-exception-3.1.html) allows that in a program under any license.
+
 ---
 
 In the downloads, all of `licenses/` is in one file, `LICENSES-OF-LIBRARIES.txt`.
